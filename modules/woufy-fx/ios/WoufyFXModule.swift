@@ -50,6 +50,37 @@ final class PHPickerHandler: NSObject, PHPickerViewControllerDelegate, UIAdaptiv
   }
 }
 
+private var exportKey: UInt8 = 0
+
+final class DocumentExportHandler: NSObject, UIDocumentPickerDelegate, UIAdaptivePresentationControllerDelegate {
+  private let lock = NSLock()
+  private var completion: ((String?) -> Void)?
+
+  init(completion: @escaping (String?) -> Void) {
+    self.completion = completion
+  }
+
+  private func finish(_ uri: String?) {
+    lock.lock()
+    let cb = completion
+    completion = nil
+    lock.unlock()
+    cb?(uri)
+  }
+
+  func documentPicker(_ controller: UIDocumentPickerViewController, didPickDocumentsAt urls: [URL]) {
+    finish(urls.first?.absoluteString)
+  }
+
+  func documentPickerWasCancelled(_ controller: UIDocumentPickerViewController) {
+    finish(nil)
+  }
+
+  func presentationControllerDidDismiss(_ presentationController: UIPresentationController) {
+    finish(nil)
+  }
+}
+
 internal func parseLocalFileURL(_ uri: String) -> URL {
   let clean = uri.hasPrefix("file://") ? String(uri.dropFirst(7)) : uri
   let decoded = clean.removingPercentEncoding ?? clean
@@ -341,6 +372,35 @@ public class WoufyFXModule: Module {
           picker.presentationController?.delegate = handler
           objc_setAssociatedObject(picker, &pickerKey, handler, .OBJC_ASSOCIATION_RETAIN_NONATOMIC)
           rootVC.present(picker, animated: true)
+        }
+      }
+    }
+
+    AsyncFunction("exportFileToFiles") { (fileUri: String, initialDirUri: String?) -> String? in
+      return try await withCheckedThrowingContinuation { continuation in
+        DispatchQueue.main.async {
+          guard let rootVC = UIApplication.shared.connectedScenes
+            .compactMap({ ($0 as? UIWindowScene)?.keyWindow?.rootViewController })
+            .first ?? UIApplication.shared.windows.first(where: { $0.isKeyWindow })?.rootViewController else {
+            continuation.resume(returning: nil)
+            return
+          }
+          var topVC = rootVC
+          while let presented = topVC.presentedViewController {
+            topVC = presented
+          }
+          let srcUrl = parseLocalFileURL(fileUri)
+          let picker = UIDocumentPickerViewController(forExporting: [srcUrl], asCopy: true)
+          if let dirUri = initialDirUri, !dirUri.isEmpty {
+            picker.directoryURL = parseLocalFileURL(dirUri)
+          }
+          let handler = DocumentExportHandler { savedUri in
+            continuation.resume(returning: savedUri)
+          }
+          picker.delegate = handler
+          picker.presentationController?.delegate = handler
+          objc_setAssociatedObject(picker, &exportKey, handler, .OBJC_ASSOCIATION_RETAIN_NONATOMIC)
+          topVC.present(picker, animated: true)
         }
       }
     }

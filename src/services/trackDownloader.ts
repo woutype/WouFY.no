@@ -1,6 +1,7 @@
 import { Platform } from 'react-native';
 import * as FileSystem from 'expo-file-system/legacy';
 import { Directory, File } from 'expo-file-system';
+import { WoufyFX } from '../../modules/woufy-fx';
 import { AudioExtension, TrackFile } from '../types';
 import { ensureAppFolders, musicDir } from './fileScanner';
 import { getState, normalizeTrackId, patchState, resolveTrackUri } from './library';
@@ -670,8 +671,41 @@ export async function downloadRemoteTrack(
   let destUri = '';
   let filename = '';
   let finalSize = fileSize;
+  const docRoot = FileSystem.documentDirectory ?? '';
 
-  if (targetDir && targetDir.uri && !targetDir.uri.startsWith('file://')) {
+  if (Platform.OS === 'ios' && !targetDir && WoufyFX?.exportFileToFiles) {
+    // Даём временному файлу чистое имя «Артист - Название.mp3», чтобы в iOS-меню «Сохранить» отображалось именно оно
+    const safeArtist = sanitizeFilenamePart(artist) || 'Unknown Artist';
+    const safeTitle = sanitizeFilenamePart(fullTitle) || 'Track';
+    filename = `${safeArtist} - ${safeTitle}.${ext}`;
+    const namedTempPath = `${cacheDir}${filename}`;
+    await FileSystem.deleteAsync(namedTempPath, { idempotent: true }).catch(() => {});
+    await FileSystem.moveAsync({ from: tempPath, to: namedTempPath });
+
+    const tempInfoNamed = await FileSystem.getInfoAsync(namedTempPath).catch(() => null);
+    if (tempInfoNamed && tempInfoNamed.exists && 'size' in tempInfoNamed && typeof tempInfoNamed.size === 'number') {
+      finalSize = tempInfoNamed.size;
+    }
+
+    await ensureAppFolders();
+    const exportedUri = await WoufyFX.exportFileToFiles(namedTempPath, musicDir()).catch(() => null);
+    if (!exportedUri) {
+      await FileSystem.deleteAsync(namedTempPath, { idempotent: true }).catch(() => {});
+      throw new DownloadApiError('Сохранение отменено', { code: 'ABORTED' });
+    }
+
+    // Если пользователь сохранил внутрь Documents/ (например, Music/), используем сохранённый файл;
+    // если в iCloud / Загрузки — оставляем также копию в Music/, чтобы трек играл в плеере.
+    if (docRoot && exportedUri.startsWith(docRoot)) {
+      destUri = exportedUri;
+      await FileSystem.deleteAsync(namedTempPath, { idempotent: true }).catch(() => {});
+    } else {
+      const allocated = await allocateUniqueFilePath(artist, fullTitle, ext);
+      destUri = allocated.uri;
+      filename = allocated.filename;
+      await FileSystem.moveAsync({ from: namedTempPath, to: destUri });
+    }
+  } else if (targetDir && targetDir.uri && !targetDir.uri.startsWith('file://')) {
     // Внешняя папка (например, Android SAF content://)
     const safeArtist = sanitizeFilenamePart(artist) || 'Unknown Artist';
     const safeTitle = sanitizeFilenamePart(fullTitle) || 'Track';
@@ -700,7 +734,6 @@ export async function downloadRemoteTrack(
       ? Math.round(destInfo.modificationTime)
       : Date.now();
 
-  const docRoot = FileSystem.documentDirectory ?? '';
   const isInsideDocDir = Boolean(docRoot && destUri.startsWith(docRoot));
   const id = isInsideDocDir ? normalizeTrackId(destUri) : destUri;
   const canonicalUri = isInsideDocDir ? resolveTrackUri(id) : destUri;

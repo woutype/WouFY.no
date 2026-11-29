@@ -34,6 +34,7 @@ export interface WoufyFXNative {
   clearNowPlaying(): void;
   enableRemote(on: boolean): void;
   pickImage(): Promise<string | null>;
+  exportFileToFiles?(fileUri: string, initialDirUri?: string | null): Promise<string | null>;
   nativeScanDirectory(directoryUri: string): Promise<
     {
       id: string;

@@ -29,7 +29,6 @@ import {
   DownloadPhase,
   downloadRemoteTrack,
   getDownloadApiConfig,
-  pickTrackSaveDirectory,
   RemoteTrackResult,
   searchRemoteTracks,
   setCustomDownloadApiUrl,
@@ -306,11 +305,6 @@ export const TrackDownloadModal: React.FC<Props> = ({
 
       Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Medium);
 
-      const targetDirectory = await pickTrackSaveDirectory().catch(() => null);
-      if (!targetDirectory || !mountedRef.current) {
-        return;
-      }
-
       const ctrl = new AbortController();
       downloadAbortsRef.current.set(item.id, ctrl);
 
@@ -322,7 +316,6 @@ export const TrackDownloadModal: React.FC<Props> = ({
       try {
         const savedTrack = await downloadRemoteTrack(item, {
           signal: ctrl.signal,
-          targetDirectory,
           onProgress: (ev) => {
             if (!mountedRef.current) return;
             setDownloads((prev) => ({
