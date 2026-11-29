@@ -1,5 +1,5 @@
 import React, { forwardRef, useCallback, useEffect, useImperativeHandle, useMemo, useRef, useState } from 'react';
-import { Animated, Easing, FlatList, LayoutAnimation, PanResponder, Platform, Pressable, RefreshControl, ScrollView, StyleSheet, Text, TextInput, View } from 'react-native';
+import { Alert, Animated, Easing, FlatList, LayoutAnimation, PanResponder, Platform, Pressable, RefreshControl, ScrollView, StyleSheet, Text, TextInput, View } from 'react-native';
 import { Ionicons } from '@expo/vector-icons';
 import * as Haptics from 'expo-haptics';
 import { LinearGradient } from 'expo-linear-gradient';
@@ -121,6 +121,7 @@ interface RowProps {
   onDragEnd: () => void;
   onPlayNextSwipe: (index: number, track: TrackFile) => void;
   onSwipeActiveChange?: (active: boolean) => void;
+  onLongPress?: (track: TrackFile) => void;
 }
 
 const SWIPE_THRESHOLD = 46;
@@ -317,6 +318,7 @@ const QueueRow = React.memo(function QueueRow(p: RowProps) {
       <Animated.View style={[styles.rowSwipeInner, { transform: [{ translateX: swipeX }] }]}>
         <PressableScale
           onPress={() => cb.current.onPlay(cb.current.queueIndex, p.track)}
+          onLongPress={() => cb.current.onLongPress?.(p.track)}
           scaleTo={0.98}
           style={styles.rowMain}
           haptic="light"
@@ -565,6 +567,7 @@ interface Props {
   onMove: (from: number, to: number) => void;
   onRefresh: () => Promise<void>;
   onTrackDownloaded?: (track: TrackFile) => Promise<void> | void;
+  onDeleteTrack?: (track: TrackFile) => Promise<void> | void;
   bottomPad: number;
   scrollToCurrentTrigger?: number;
   onGestureActiveChange?: (active: boolean) => void;
@@ -604,6 +607,7 @@ export const QueueView: React.FC<Props> = ({
   onMove,
   onRefresh,
   onTrackDownloaded,
+  onDeleteTrack,
   bottomPad,
   scrollToCurrentTrigger,
   onGestureActiveChange,
@@ -1008,6 +1012,38 @@ export const QueueView: React.FC<Props> = ({
     cbs.current.onPlay(i, track);
   }, []);
 
+  const handleLongPressTrack = useCallback(
+    (track: TrackFile) => {
+      if (!onDeleteTrack) return;
+      Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Medium);
+      Alert.alert(track.title, track.artist || 'Трек из библиотеки', [
+        { text: 'Отмена', style: 'cancel' },
+        {
+          text: 'Удалить',
+          style: 'destructive',
+          onPress: () => {
+            Alert.alert(
+              'Удалить трек из папки?',
+              `Файл «${track.filename}» будет аккуратно удалён с устройства.`,
+              [
+                { text: 'Отмена', style: 'cancel' },
+                {
+                  text: 'Да',
+                  style: 'destructive',
+                  onPress: () => {
+                    Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success);
+                    onDeleteTrack(track);
+                  },
+                },
+              ]
+            );
+          },
+        },
+      ]);
+    },
+    [onDeleteTrack]
+  );
+
   const renderItem = useCallback(
     ({ item }: { item: { track: TrackFile; qi: number } }) => {
       const curIdx = currentTrackIndex >= 0 ? currentTrackIndex : currentIndex;
@@ -1032,6 +1068,7 @@ export const QueueView: React.FC<Props> = ({
           onDragEnd={onDragEnd}
           onPlayNextSwipe={handlePlayNextSwipe}
           onSwipeActiveChange={onGestureActiveChange}
+          onLongPress={handleLongPressTrack}
         />
       );
     },
@@ -1049,6 +1086,7 @@ export const QueueView: React.FC<Props> = ({
       onDragEnd,
       handlePlayNextSwipe,
       onGestureActiveChange,
+      handleLongPressTrack,
     ]
   );
 

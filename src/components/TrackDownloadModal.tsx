@@ -29,6 +29,7 @@ import {
   DownloadPhase,
   downloadRemoteTrack,
   getDownloadApiConfig,
+  pickTrackSaveDirectory,
   RemoteTrackResult,
   searchRemoteTracks,
   setCustomDownloadApiUrl,
@@ -304,6 +305,12 @@ export const TrackDownloadModal: React.FC<Props> = ({
       }
 
       Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Medium);
+
+      const targetDirectory = await pickTrackSaveDirectory().catch(() => null);
+      if (!targetDirectory || !mountedRef.current) {
+        return;
+      }
+
       const ctrl = new AbortController();
       downloadAbortsRef.current.set(item.id, ctrl);
 
@@ -315,6 +322,7 @@ export const TrackDownloadModal: React.FC<Props> = ({
       try {
         const savedTrack = await downloadRemoteTrack(item, {
           signal: ctrl.signal,
+          targetDirectory,
           onProgress: (ev) => {
             if (!mountedRef.current) return;
             setDownloads((prev) => ({
@@ -566,37 +574,7 @@ export const TrackDownloadModal: React.FC<Props> = ({
                 </View>
               </View>
 
-              {!network.internetAccessEnabled ? (
-                <View style={styles.offlineContainer}>
-                  <View style={styles.offlineIconBadge}>
-                    <Ionicons name="cloud-offline-outline" size={36} color={colors.text2} />
-                  </View>
-                  <Text style={styles.offlineTitle}>Включите в настройках приложения доступ к интернету</Text>
-                  <Text style={styles.offlineSub}>
-                    Поиск и загрузка треков в библиотеку недоступны, пока приложение работает в офлайн-режиме.
-                  </Text>
-
-                  {onOpenSettings && (
-                    <PressableScale
-                      onPress={() => {
-                        handleClose();
-                        setTimeout(() => {
-                          onOpenSettings?.();
-                        }, 240);
-                      }}
-                      style={styles.openSettingsPill}
-                      haptic="medium"
-                    >
-                      <Ionicons name="settings-outline" size={16} color={colors.onAccent} style={{ marginRight: 8 }} />
-                      <Text style={styles.openSettingsPillText}>Открыть настройки</Text>
-                    </PressableScale>
-                  )}
-
-                  <PressableScale onPress={handleClose} style={styles.closeOfflinePill} haptic="light">
-                    <Text style={styles.closeOfflinePillText}>Закрыть</Text>
-                  </PressableScale>
-                </View>
-              ) : (
+              {network.internetAccessEnabled && (
                 <>
                   {/* Поля ввода: название трека и (опционально) исполнитель */}
                   <View style={styles.inputsStack}>
@@ -659,7 +637,41 @@ export const TrackDownloadModal: React.FC<Props> = ({
               )}
             </View>
 
-            {network.internetAccessEnabled && (
+            {!network.internetAccessEnabled ? (
+              <View style={styles.offlineContainer}>
+                <View style={styles.offlineIconBadge}>
+                  <Ionicons name="cloud-offline-outline" size={36} color={colors.text2} />
+                </View>
+                <Text style={styles.offlineTitle}>Включите в настройках приложения доступ к интернету</Text>
+                <Text style={styles.offlineSub}>
+                  Поиск и загрузка треков в библиотеку недоступны, пока приложение работает в офлайн-режиме.
+                </Text>
+
+                {onOpenSettings && (
+                  <PressableScale
+                    onPress={() => {
+                      handleClose();
+                      setTimeout(() => {
+                        onOpenSettings?.();
+                      }, 240);
+                    }}
+                    scaleTo={0.96}
+                    haptic="medium"
+                  >
+                    <View style={styles.openSettingsPill}>
+                      <Ionicons name="settings-outline" size={16} color={colors.onAccent} style={{ marginRight: 8 }} />
+                      <Text style={styles.openSettingsPillText}>Открыть настройки</Text>
+                    </View>
+                  </PressableScale>
+                )}
+
+                <PressableScale onPress={handleClose} scaleTo={0.96} haptic="light">
+                  <View style={styles.closeOfflinePill}>
+                    <Text style={styles.closeOfflinePillText}>Закрыть</Text>
+                  </View>
+                </PressableScale>
+              </View>
+            ) : (
               <>
                 <View style={styles.dividerWrap} pointerEvents="none">
               <LinearGradient

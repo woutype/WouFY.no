@@ -12,7 +12,9 @@ import { sampleBus } from './src/services/sampleBus';
 import { musicHaptics } from './src/services/musicHaptics';
 import { bpmService } from './src/services/bpm';
 import { volumeService } from './src/services/volumeService';
-import { flushState, getState, loadCachedTracks, loadState, patchState, resolveTrackUri, saveCachedTracks } from './src/services/library';
+import * as FileSystem from 'expo-file-system/legacy';
+import { flushState, getState, loadCachedTracks, loadState, patchState, pruneDeletedTrackState, resolveTrackUri, saveCachedTracks } from './src/services/library';
+import { cachePathFor } from './src/services/lyrics';
 import { deriveFx } from './src/services/audioEngine';
 import { WoufyFX } from './src/services/fxPlayer';
 import { useAudioEngine, useEngineState } from './src/hooks/useAudioController';
@@ -377,6 +379,33 @@ function Root() {
     [engine]
   );
 
+  const handleDeleteTrack = useCallback(
+    async (target: TrackFile) => {
+      lastScanAt.current = Date.now();
+      // 1. Аккуратно удаляем аудиофайл и связанные боковые файлы (.lrc, кэш)
+      await FileSystem.deleteAsync(target.uri, { idempotent: true }).catch(() => {});
+      const lrcPath = target.uri.replace(/\.[^/.]+$/, '.lrc');
+      if (lrcPath !== target.uri) {
+        await FileSystem.deleteAsync(lrcPath, { idempotent: true }).catch(() => {});
+      }
+      await FileSystem.deleteAsync(cachePathFor(target), { idempotent: true }).catch(() => {});
+      if (target.artworkUri) {
+        await FileSystem.deleteAsync(target.artworkUri, { idempotent: true }).catch(() => {});
+      }
+
+      // 2. Обновляем библиотеку и очередь
+      libRef.current.delete(target.id);
+      const nextTracks = [...libRef.current.values()];
+      setLibCount(nextTracks.length);
+      const st = getState();
+      const nextLastId = st.lastTrackId === target.id ? undefined : st.lastTrackId;
+      engine.setLibrary(nextTracks, st.order, nextLastId);
+      await saveCachedTracks(nextTracks).catch(() => {});
+      await pruneDeletedTrackState(new Set(nextTracks.map((t) => t.id))).catch(() => {});
+    },
+    [engine]
+  );
+
   const shareFileUri = useCallback(async (uri: string, target: TrackFile, suffix = '') => {
     try {
       const label = `${target.artist} — ${target.title}${suffix}`;
@@ -556,6 +585,7 @@ function Root() {
               await rescan();
             }}
             onTrackDownloaded={handleTrackDownloaded}
+            onDeleteTrack={handleDeleteTrack}
             onOpenSettings={() => setShowSettings(true)}
             bottomPad={bottomPad}
             scrollToCurrentTrigger={scrollToCurrentTrigger}

@@ -1,9 +1,12 @@
+import { Platform } from 'react-native';
 import * as FileSystem from 'expo-file-system/legacy';
+import { Directory, File } from 'expo-file-system';
 import { AudioExtension, TrackFile } from '../types';
 import { ensureAppFolders, musicDir } from './fileScanner';
 import { getState, normalizeTrackId, patchState, resolveTrackUri } from './library';
 import { downloadCoverToCache } from './onlineArtwork';
 import { parseAudioTags } from './id3Parser';
+import { embedId3TagsAndCover } from './id3Writer';
 import { parseLrc, saveLrc } from './lyrics';
 import { isInternetAccessEnabled } from './networkAccess';
 
@@ -451,8 +454,14 @@ function sanitizeFilenamePart(text: string): string {
     .slice(0, 90);
 }
 
-async function allocateUniqueFilePath(artist: string, title: string, ext: AudioExtension): Promise<{ uri: string; filename: string }> {
-  const dir = musicDir();
+async function allocateUniqueFilePath(
+  artist: string,
+  title: string,
+  ext: AudioExtension,
+  customDirUri?: string
+): Promise<{ uri: string; filename: string }> {
+  const rawDir = customDirUri || musicDir();
+  const dir = rawDir.endsWith('/') ? rawDir : `${rawDir}/`;
   const safeArtist = sanitizeFilenamePart(artist) || 'Unknown Artist';
   const safeTitle = sanitizeFilenamePart(title) || 'Track';
   const base = `${safeArtist} - ${safeTitle}`;
@@ -473,10 +482,29 @@ async function allocateUniqueFilePath(artist: string, title: string, ext: AudioE
 }
 
 /**
+ * Открывает системный выбор папки для сохранения трека, начиная с папки Music приложения.
+ * Возвращает null, если пользователь отменил выбор.
+ */
+export async function pickTrackSaveDirectory(): Promise<Directory | null> {
+  await ensureAppFolders();
+  try {
+    const initial = Platform.OS === 'ios' ? musicDir() : undefined;
+    return await Directory.pickDirectoryAsync(initial);
+  } catch (e: any) {
+    const msg = String(e?.message ?? e ?? '').toLowerCase();
+    const code = String(e?.code ?? '').toLowerCase();
+    if (msg.includes('cancel') || code.includes('cancel')) {
+      return null;
+    }
+    throw e;
+  }
+}
+
+/**
  * Полный цикл скачивания трека:
  * 1. Запрос метаданных (обложка, текст/LRC, прямая ссылка) при поддержке бэкенда.
  * 2. Потоковая загрузка MP3 с прогрессом через expo-file-system.
- * 3. Сохранение в папку Music/, кэширование обложки и LRC, чтение встроенных ID3-тегов.
+ * 3. Вшивание обложки и ID3-тегов в файл, сохранение в выбранную папку (по умолчанию Music/).
  * 4. Возврат готового TrackFile для мгновенного добавления в локальную библиотеку.
  */
 export async function downloadRemoteTrack(
@@ -484,6 +512,7 @@ export async function downloadRemoteTrack(
   options?: {
     onProgress?: (event: DownloadProgressEvent) => void;
     signal?: AbortSignal;
+    targetDirectory?: Directory | null;
   }
 ): Promise<TrackFile> {
   if (!isInternetAccessEnabled()) {
@@ -628,18 +657,53 @@ export async function downloadRemoteTrack(
         : undefined;
   const ext: AudioExtension = headerExt ?? extraMeta?.extension ?? track.extension ?? 'mp3';
 
-  // Переносим готовый файл в Music/ в самом конце, когда обложка и метаданные уже готовы
-  const { uri: destUri, filename } = await allocateUniqueFilePath(artist, fullTitle, ext);
-  await FileSystem.moveAsync({ from: tempPath, to: destUri });
+  // Вшиваем обложку и ID3v2.3 теги прямо в MP3-файл, чтобы обложка отображалась в приложении «Файлы»
+  if (ext === 'mp3') {
+    await embedId3TagsAndCover(
+      tempPath,
+      { title: fullTitle, artist, album, year, genre, trackNumber, bpm },
+      cachedCoverUri
+    );
+  }
+
+  const targetDir = options?.targetDirectory;
+  let destUri = '';
+  let filename = '';
+  let finalSize = fileSize;
+
+  if (targetDir && targetDir.uri && !targetDir.uri.startsWith('file://')) {
+    // Внешняя папка (например, Android SAF content://)
+    const safeArtist = sanitizeFilenamePart(artist) || 'Unknown Artist';
+    const safeTitle = sanitizeFilenamePart(fullTitle) || 'Track';
+    filename = `${safeArtist} - ${safeTitle}.${ext}`;
+    const bytes = await new File(tempPath).bytes();
+    finalSize = bytes.length;
+    const mime = ext === 'm4a' ? 'audio/mp4' : 'audio/mpeg';
+    const created = targetDir.createFile(filename, mime);
+    created.write(bytes);
+    destUri = created.uri;
+    await FileSystem.deleteAsync(tempPath, { idempotent: true }).catch(() => {});
+  } else {
+    const customDir = targetDir?.uri?.startsWith('file://') ? targetDir.uri : undefined;
+    const allocated = await allocateUniqueFilePath(artist, fullTitle, ext, customDir);
+    destUri = allocated.uri;
+    filename = allocated.filename;
+    await FileSystem.moveAsync({ from: tempPath, to: destUri });
+  }
 
   const destInfo = await FileSystem.getInfoAsync(destUri).catch(() => null);
+  if (destInfo && destInfo.exists && 'size' in destInfo && typeof destInfo.size === 'number') {
+    finalSize = destInfo.size;
+  }
   const actualMtime =
     destInfo && destInfo.exists && 'modificationTime' in destInfo && typeof destInfo.modificationTime === 'number'
       ? Math.round(destInfo.modificationTime)
       : Date.now();
 
-  const id = normalizeTrackId(destUri);
-  const canonicalUri = resolveTrackUri(id);
+  const docRoot = FileSystem.documentDirectory ?? '';
+  const isInsideDocDir = Boolean(docRoot && destUri.startsWith(docRoot));
+  const id = isInsideDocDir ? normalizeTrackId(destUri) : destUri;
+  const canonicalUri = isInsideDocDir ? resolveTrackUri(id) : destUri;
   const finalArtworkUri = cachedCoverUri || embeddedTags?.artworkUri || undefined;
 
   const rawLyrics = extraMeta?.syncedLyrics || extraMeta?.lyrics || embeddedTags?.lyrics || undefined;
@@ -663,7 +727,7 @@ export async function downloadRemoteTrack(
       ? parsedSynced.map((l) => ({ time: l.time, text: l.text }))
       : embeddedTags?.syncedLyrics,
     bpmTag: bpm ?? embeddedTags?.bpm,
-    size: fileSize,
+    size: finalSize,
     mtime: actualMtime,
     trackNumber: trackNumber ?? embeddedTags?.trackNumber,
     discNumber: discNumber ?? embeddedTags?.discNumber,

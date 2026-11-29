@@ -519,28 +519,16 @@ export const SettingsModal: React.FC<Props> = ({
               }}
             />
             {!network.internetAccessEnabled && (
-              <View style={{ marginTop: 10 }}>
-                <Glass radius={999} style={{ marginBottom: 6 }}>
-                  <View style={{ paddingHorizontal: 16, paddingVertical: 4 }}>
-                    <ToggleRow
-                      title="Только загрузка текста"
-                      desc="Разрешить поиск текстов песен в базе LRCLIB"
-                      value={network.lyricsOnlyInternet}
-                      onChange={(v) => {
-                        Haptics.selectionAsync();
-                        smooth();
-                        updateNetworkSettings({ lyricsOnlyInternet: v });
-                      }}
-                      sub
-                    />
-                  </View>
-                </Glass>
-                <Text style={styles.note}>
-                  {network.lyricsOnlyInternet
-                    ? 'Офлайн-режим: доступ к сети разрешён только для текстов песен (LRCLIB). Скачивание треков и обложек отключено.'
-                    : 'Полный офлайн-режим: все сетевые запросы приложения полностью отключены.'}
-                </Text>
-              </View>
+              <ToggleRow
+                title="Только загрузка текста"
+                desc="Разрешить поиск текстов песен в базе LRCLIB"
+                value={network.lyricsOnlyInternet}
+                onChange={(v) => {
+                  Haptics.selectionAsync();
+                  smooth();
+                  updateNetworkSettings({ lyricsOnlyInternet: v });
+                }}
+              />
             )}
 
             {/* ───── Библиотека ───── */}
