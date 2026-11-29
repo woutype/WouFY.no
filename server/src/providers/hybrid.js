@@ -445,15 +445,17 @@ export async function streamHybridTrackToResponse(track, res, signal) {
           return;
         }
 
-        // HLS MP3 или HLS AAC — транслируем через ffmpeg со STREAM COPY (-c:a copy, 0% перекодирования!)
-        const isAac = streamInfo.ext === 'm4a';
-        const filename = sanitizeDownloadFilename(track.artist, track.title, isAac ? 'm4a' : 'mp3');
-        res.setHeader('Content-Type', isAac ? 'audio/mp4' : 'audio/mpeg');
+        // HLS (AAC или MP3) — конвертируем в чистый поток MP3 (256 kbps) за считанные секунды
+        const filename = sanitizeDownloadFilename(track.artist, track.title, 'mp3');
+        res.setHeader('Content-Type', 'audio/mpeg');
         res.setHeader(
           'Content-Disposition',
-          `attachment; filename="track.${isAac ? 'm4a' : 'mp3'}"; filename*=UTF-8''${encodeURIComponent(filename)}`
+          `attachment; filename="track.mp3"; filename*=UTF-8''${encodeURIComponent(filename)}`
         );
         res.flushHeaders?.();
+
+        const id3 = buildId3v23Header(track);
+        if (id3.length) res.write(id3);
 
         const ffmpegArgs = [
           '-y',
@@ -461,15 +463,15 @@ export async function streamHybridTrackToResponse(track, res, signal) {
           'error',
           '-i',
           streamInfo.streamUrl,
+          '-vn',
           '-c:a',
-          'copy',
+          'libmp3lame',
+          '-b:a',
+          '256k',
+          '-f',
+          'mp3',
+          'pipe:1',
         ];
-
-        if (isAac) {
-          ffmpegArgs.push('-movflags', 'frag_keyframe+empty_moov', '-f', 'mp4', 'pipe:1');
-        } else {
-          ffmpegArgs.push('-f', 'mp3', 'pipe:1');
-        }
 
         const ffmpegProc = spawn('ffmpeg', ffmpegArgs, { stdio: ['ignore', 'pipe', 'pipe'] });
         const onAbort = () => ffmpegProc.kill('SIGKILL');
@@ -506,7 +508,7 @@ export async function streamHybridTrackToResponse(track, res, signal) {
     throw new Error('Не удалось получить аудиопоток трека');
   }
 
-  // Прокачиваем через ffmpeg stream copy live
+  // Прокачиваем через ffmpeg в чистый MP3
   const filename = sanitizeDownloadFilename(track.artist, track.title, 'mp3');
   res.setHeader('Content-Type', 'audio/mpeg');
   res.setHeader(
@@ -515,9 +517,12 @@ export async function streamHybridTrackToResponse(track, res, signal) {
   );
   res.flushHeaders?.();
 
+  const id3 = buildId3v23Header(track);
+  if (id3.length) res.write(id3);
+
   const ffmpegFallback = spawn(
     'ffmpeg',
-    ['-y', '-loglevel', 'error', '-i', directUrl, '-c:a', 'copy', '-f', 'mp3', 'pipe:1'],
+    ['-y', '-loglevel', 'error', '-i', directUrl, '-vn', '-c:a', 'libmp3lame', '-b:a', '256k', '-f', 'mp3', 'pipe:1'],
     { stdio: ['ignore', 'pipe', 'pipe'] }
   );
 

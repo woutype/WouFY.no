@@ -1,4 +1,4 @@
-import { File } from 'expo-file-system';
+import * as FileSystem from 'expo-file-system/legacy';
 
 export interface Id3TagInput {
   title?: string;
@@ -8,6 +8,24 @@ export interface Id3TagInput {
   genre?: string;
   trackNumber?: number;
   bpm?: number;
+}
+
+function base64ToUint8Array(base64: string): Uint8Array {
+  const binaryString = atob(base64);
+  const len = binaryString.length;
+  const bytes = new Uint8Array(len);
+  for (let i = 0; i < len; i++) bytes[i] = binaryString.charCodeAt(i);
+  return bytes;
+}
+
+function uint8ArrayToBase64(bytes: Uint8Array): string {
+  let binary = '';
+  const chunkSize = 8192;
+  for (let i = 0; i < bytes.byteLength; i += chunkSize) {
+    const chunk = bytes.subarray(i, Math.min(i + chunkSize, bytes.byteLength));
+    binary += String.fromCharCode.apply(null, chunk as unknown as number[]);
+  }
+  return btoa(binary);
 }
 
 function encodeAscii(str: string): Uint8Array {
@@ -112,7 +130,7 @@ function findExistingId3End(audioBytes: Uint8Array): number {
 
 /**
  * Вшивает ID3v2.3 теги и обложку (APIC) прямо в MP3-файл на диске.
- * Работает локально за ~10-20 мс без FFmpeg.
+ * Работает локально за ~20-50 мс без FFmpeg.
  */
 export async function embedId3TagsAndCover(
   mp3Uri: string,
@@ -120,14 +138,19 @@ export async function embedId3TagsAndCover(
   coverUri?: string | null
 ): Promise<boolean> {
   try {
-    const mp3File = new File(mp3Uri);
-    const audioBytes = await mp3File.bytes();
+    const mp3Base64 = await FileSystem.readAsStringAsync(mp3Uri, {
+      encoding: FileSystem.EncodingType.Base64,
+    });
+    const audioBytes = base64ToUint8Array(mp3Base64);
     if (!audioBytes || audioBytes.length < 128) return false;
 
     let coverBytes: Uint8Array | null = null;
     if (coverUri) {
       try {
-        coverBytes = await new File(coverUri).bytes();
+        const coverBase64 = await FileSystem.readAsStringAsync(coverUri, {
+          encoding: FileSystem.EncodingType.Base64,
+        });
+        coverBytes = base64ToUint8Array(coverBase64);
       } catch {
         coverBytes = null;
       }
@@ -169,7 +192,9 @@ export async function embedId3TagsAndCover(
     const rawAudio = audioStart > 0 ? audioBytes.subarray(audioStart) : audioBytes;
     const finalBytes = concatBytes([header, body, rawAudio]);
 
-    mp3File.write(finalBytes);
+    await FileSystem.writeAsStringAsync(mp3Uri, uint8ArrayToBase64(finalBytes), {
+      encoding: FileSystem.EncodingType.Base64,
+    });
     return true;
   } catch {
     return false;

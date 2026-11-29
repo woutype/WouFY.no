@@ -673,39 +673,9 @@ export async function downloadRemoteTrack(
   let finalSize = fileSize;
   const docRoot = FileSystem.documentDirectory ?? '';
 
-  if (Platform.OS === 'ios' && !targetDir && WoufyFX?.exportFileToFiles) {
-    // Даём временному файлу чистое имя «Артист - Название.mp3», чтобы в iOS-меню «Сохранить» отображалось именно оно
-    const safeArtist = sanitizeFilenamePart(artist) || 'Unknown Artist';
-    const safeTitle = sanitizeFilenamePart(fullTitle) || 'Track';
-    filename = `${safeArtist} - ${safeTitle}.${ext}`;
-    const namedTempPath = `${cacheDir}${filename}`;
-    await FileSystem.deleteAsync(namedTempPath, { idempotent: true }).catch(() => {});
-    await FileSystem.moveAsync({ from: tempPath, to: namedTempPath });
+  await ensureAppFolders();
 
-    const tempInfoNamed = await FileSystem.getInfoAsync(namedTempPath).catch(() => null);
-    if (tempInfoNamed && tempInfoNamed.exists && 'size' in tempInfoNamed && typeof tempInfoNamed.size === 'number') {
-      finalSize = tempInfoNamed.size;
-    }
-
-    await ensureAppFolders();
-    const exportedUri = await WoufyFX.exportFileToFiles(namedTempPath, musicDir()).catch(() => null);
-    if (!exportedUri) {
-      await FileSystem.deleteAsync(namedTempPath, { idempotent: true }).catch(() => {});
-      throw new DownloadApiError('Сохранение отменено', { code: 'ABORTED' });
-    }
-
-    // Если пользователь сохранил внутрь Documents/ (например, Music/), используем сохранённый файл;
-    // если в iCloud / Загрузки — оставляем также копию в Music/, чтобы трек играл в плеере.
-    if (docRoot && exportedUri.startsWith(docRoot)) {
-      destUri = exportedUri;
-      await FileSystem.deleteAsync(namedTempPath, { idempotent: true }).catch(() => {});
-    } else {
-      const allocated = await allocateUniqueFilePath(artist, fullTitle, ext);
-      destUri = allocated.uri;
-      filename = allocated.filename;
-      await FileSystem.moveAsync({ from: namedTempPath, to: destUri });
-    }
-  } else if (targetDir && targetDir.uri && !targetDir.uri.startsWith('file://')) {
+  if (targetDir && targetDir.uri && !targetDir.uri.startsWith('file://')) {
     // Внешняя папка (например, Android SAF content://)
     const safeArtist = sanitizeFilenamePart(artist) || 'Unknown Artist';
     const safeTitle = sanitizeFilenamePart(fullTitle) || 'Track';
