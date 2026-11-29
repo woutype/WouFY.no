@@ -5,6 +5,7 @@ import { getState, normalizeTrackId, patchState, resolveTrackUri } from './libra
 import { downloadCoverToCache } from './onlineArtwork';
 import { parseAudioTags } from './id3Parser';
 import { parseLrc, saveLrc } from './lyrics';
+import { isInternetAccessEnabled } from './networkAccess';
 
 /* ───────── Конфигурация Render-бэкенда ───────── */
 
@@ -145,11 +146,11 @@ export interface DownloadProgressEvent {
 
 export class DownloadApiError extends Error {
   status?: number;
-  code?: 'NOT_CONFIGURED' | 'NETWORK' | 'ABORTED' | 'HTTP' | 'EMPTY_FILE';
+  code?: 'NOT_CONFIGURED' | 'NETWORK' | 'ABORTED' | 'HTTP' | 'EMPTY_FILE' | 'OFFLINE';
 
   constructor(
     message: string,
-    opts?: { status?: number; code?: 'NOT_CONFIGURED' | 'NETWORK' | 'ABORTED' | 'HTTP' | 'EMPTY_FILE' }
+    opts?: { status?: number; code?: 'NOT_CONFIGURED' | 'NETWORK' | 'ABORTED' | 'HTTP' | 'EMPTY_FILE' | 'OFFLINE' }
   ) {
     super(message);
     this.name = 'DownloadApiError';
@@ -292,6 +293,7 @@ function resolveEndpointUrl(baseUrl: string, pathOrUrl: string): string {
 
 /** Проверка доступности Render-бэкенда (и «прогрев» инстанса при cold start) */
 export async function checkDownloadBackendHealth(signal?: AbortSignal): Promise<boolean> {
+  if (!isInternetAccessEnabled()) return false;
   const { baseUrl } = getDownloadApiConfig();
   if (!baseUrl) return false;
   try {
@@ -313,6 +315,11 @@ export async function searchRemoteTracks(params: {
   limit?: number;
   signal?: AbortSignal;
 }): Promise<RemoteTrackResult[]> {
+  if (!isInternetAccessEnabled()) {
+    throw new DownloadApiError('Включите доступ к интернету в настройках приложения', {
+      code: 'OFFLINE',
+    });
+  }
   const { baseUrl } = getDownloadApiConfig();
   if (!baseUrl) {
     throw new DownloadApiError('Не указан URL сервера скачивания (EXPO_PUBLIC_DOWNLOAD_API_URL).', {
@@ -390,6 +397,7 @@ export async function fetchRemoteTrackMetadata(
   track: RemoteTrackResult,
   signal?: AbortSignal
 ): Promise<RemoteTrackMetadata | null> {
+  if (!isInternetAccessEnabled()) return null;
   const { baseUrl } = getDownloadApiConfig();
   if (!baseUrl) return null;
 
@@ -478,6 +486,9 @@ export async function downloadRemoteTrack(
     signal?: AbortSignal;
   }
 ): Promise<TrackFile> {
+  if (!isInternetAccessEnabled()) {
+    throw new DownloadApiError('Включите доступ к интернету в настройках приложения', { code: 'OFFLINE' });
+  }
   const { baseUrl } = getDownloadApiConfig();
   if (!baseUrl) {
     throw new DownloadApiError('Не указан URL сервера скачивания.', { code: 'NOT_CONFIGURED' });
@@ -605,8 +616,17 @@ export async function downloadRemoteTrack(
   const genre = track.genre || extraMeta?.genre;
   const bpm = track.bpm ?? extraMeta?.bpm;
   const trackNumber = track.trackNumber ?? extraMeta?.trackNumber;
-  const discNumber = track.discNumber ?? extraMeta?.discNumber;
-  const ext = extraMeta?.extension ?? track.extension ?? 'mp3';
+  const discNumber = extraMeta?.discNumber;
+  const ct = String(
+    downloadResult?.headers?.['Content-Type'] ?? downloadResult?.headers?.['content-type'] ?? ''
+  ).toLowerCase();
+  const headerExt: AudioExtension | undefined =
+    ct.includes('audio/mp4') || ct.includes('audio/m4a')
+      ? 'm4a'
+      : ct.includes('audio/mpeg')
+        ? 'mp3'
+        : undefined;
+  const ext: AudioExtension = headerExt ?? extraMeta?.extension ?? track.extension ?? 'mp3';
 
   // Переносим готовый файл в Music/ в самом конце, когда обложка и метаданные уже готовы
   const { uri: destUri, filename } = await allocateUniqueFilePath(artist, fullTitle, ext);

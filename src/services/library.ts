@@ -1,6 +1,6 @@
 import * as FileSystem from 'expo-file-system/legacy';
 import { Platform } from 'react-native';
-import { DJSettings, FxSettings, RepeatMode, TrackFile } from '../types';
+import { DJSettings, FxSettings, NetworkSettings, RepeatMode, TrackFile } from '../types';
 
 /**
  * Небольшое JSON-хранилище состояния приложения.
@@ -39,6 +39,8 @@ export interface PersistedState {
   lyricsOffset?: Record<string, number>;
   /** пользовательский URL бэкенда скачивания (переопределяет EXPO_PUBLIC_DOWNLOAD_API_URL) */
   downloadApiUrl?: string;
+  /** настройки доступа к сети и офлайн-режима */
+  network?: NetworkSettings;
 }
 
 export function getDocRoot(): string {

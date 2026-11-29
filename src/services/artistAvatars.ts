@@ -2,6 +2,7 @@ import * as FileSystem from 'expo-file-system/legacy';
 import { DATA_DIR, ensureDataDir } from './library';
 import { TrackFile } from '../types';
 import { splitArtists } from './queueOrder';
+import { isInternetAccessEnabled } from './networkAccess';
 
 const AVATARS_FILE = `${DATA_DIR}artist_avatars_v4.json`;
 
@@ -166,6 +167,9 @@ export async function getArtistAvatar(artist: string, tracks?: TrackFile[]): Pro
     if (!clean) return null;
 
     const artistTracks = findArtistTracks(norm, tracks);
+    if (!isInternetAccessEnabled()) {
+      return artistTracks.find((t) => t.artworkUri && t.artworkUri.length > 0)?.artworkUri || null;
+    }
     const sampleTitle = artistTracks.find((t) => t.title && t.title.trim().length > 0)?.title?.trim();
 
     // 1. Основной источник: Apple Music Connect

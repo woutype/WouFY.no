@@ -2,6 +2,7 @@ import { Linking, Platform } from 'react-native';
 import * as FileSystem from 'expo-file-system/legacy';
 import { WoufyFX } from '../../modules/woufy-fx';
 import appConfig from '../../app.json';
+import { isInternetAccessEnabled } from './networkAccess';
 
 export const CURRENT_VERSION: string = appConfig?.expo?.version || '1.2.8';
 
@@ -56,6 +57,17 @@ async function fetchWithTimeout(url: string, init: RequestInit, timeoutMs = 1200
 }
 
 export async function checkForUpdate(force = false): Promise<UpdateInfo> {
+  if (!isInternetAccessEnabled()) {
+    return {
+      hasUpdate: false,
+      currentVersion: CURRENT_VERSION,
+      latestVersion: CURRENT_VERSION,
+      notes: '',
+      ipaUrl: '',
+      apkUrl: '',
+      releaseUrl: PUBLIC_REPO_RELEASES,
+    };
+  }
   if (cachedUpdate && !force) return cachedUpdate;
 
   let latestVersion = CURRENT_VERSION;

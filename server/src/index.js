@@ -19,10 +19,9 @@ import {
   searchYtTracks,
 } from './providers/ytdlp.js';
 import {
-  downloadHybridTrackToMp3,
-  resolveBestAudioSource,
   resolveHybridTrack,
   searchHybridTracks,
+  streamHybridTrackToResponse,
 } from './providers/hybrid.js';
 
 const PORT = Number(process.env.PORT) || 3000;
@@ -138,9 +137,6 @@ app.get('/api/tracks/:id/metadata', authMiddleware, async (req, res) => {
       return res.status(404).json({ error: 'Track not found' });
     }
 
-    if (kind === 'hybrid') {
-      resolveBestAudioSource(track).catch(() => {});
-    }
 
     const [lrclib, vkLyrics] = await Promise.all([
       fetchLrclibLyrics({
@@ -174,19 +170,14 @@ app.get('/api/tracks/:id/metadata', authMiddleware, async (req, res) => {
   }
 });
 
-/** Скачивание трека в MP3 с вшитыми ID3-тегами и обложкой */
+/** Скачивание трека (прямой стриминг с минимальным TTFB < 0.8s) */
 app.get('/api/tracks/:id/download', authMiddleware, async (req, res) => {
   const id = String(req.params.id || '').trim();
   if (!id) return res.status(400).json({ error: 'Missing track id' });
 
-  const tempPath = path.join(
-    os.tmpdir(),
-    `woufy_track_${Date.now()}_${Math.random().toString(36).slice(2, 8)}.mp3`
-  );
-
-  const cleanup = () => {
-    fsp.unlink(tempPath).catch(() => {});
-  };
+  const abortCtrl = new AbortController();
+  const onClose = () => abortCtrl.abort();
+  req.on('close', onClose);
 
   try {
     const { kind, track } = await resolveTrackById(id);
@@ -194,43 +185,64 @@ app.get('/api/tracks/:id/download', authMiddleware, async (req, res) => {
       return res.status(404).json({ error: 'Track not found' });
     }
 
-    if (kind === 'vk') {
-      await downloadVkTrackToMp3(track, tempPath);
-    } else if (kind === 'hybrid') {
-      await downloadHybridTrackToMp3(track, tempPath);
-    } else {
-      await downloadYtTrackToMp3(track, tempPath);
+    if (kind === 'hybrid') {
+      await streamHybridTrackToResponse(track, res, abortCtrl.signal);
+      return;
     }
 
-    const stat = await fsp.stat(tempPath);
-    if (!stat.size || stat.size < 1024) {
-      cleanup();
-      return res.status(502).json({ error: 'Downloaded audio file is empty' });
-    }
-
-    const filename = sanitizeDownloadFilename(track.artist, track.title);
-    res.setHeader('Content-Type', 'audio/mpeg');
-    res.setHeader('Content-Length', String(stat.size));
-    res.setHeader(
-      'Content-Disposition',
-      `attachment; filename="track.mp3"; filename*=UTF-8''${encodeURIComponent(filename)}`
+    // Резервный путь для VK / yt-dlp
+    const tempPath = path.join(
+      os.tmpdir(),
+      `woufy_track_${Date.now()}_${Math.random().toString(36).slice(2, 8)}.mp3`
     );
+    const cleanup = () => {
+      fsp.unlink(tempPath).catch(() => {});
+    };
 
-    const stream = fs.createReadStream(tempPath);
-    stream.on('error', (err) => {
-      console.error('[download:stream]', err);
+    try {
+      if (kind === 'vk') {
+        await downloadVkTrackToMp3(track, tempPath);
+      } else {
+        await downloadYtTrackToMp3(track, tempPath);
+      }
+
+      const stat = await fsp.stat(tempPath);
+      if (!stat.size || stat.size < 1024) {
+        cleanup();
+        return res.status(502).json({ error: 'Downloaded audio file is empty' });
+      }
+
+      const filename = sanitizeDownloadFilename(track.artist, track.title);
+      res.setHeader('Content-Type', 'audio/mpeg');
+      res.setHeader('Content-Length', String(stat.size));
+      res.setHeader(
+        'Content-Disposition',
+        `attachment; filename="track.mp3"; filename*=UTF-8''${encodeURIComponent(filename)}`
+      );
+
+      const stream = fs.createReadStream(tempPath);
+      stream.on('error', (err) => {
+        console.error('[download:stream]', err);
+        cleanup();
+        if (!res.headersSent) res.status(500).end();
+      });
+      res.on('close', cleanup);
+      res.on('finish', cleanup);
+      stream.pipe(res);
+    } catch (err) {
       cleanup();
-      if (!res.headersSent) res.status(500).end();
-    });
-    res.on('close', cleanup);
-    res.on('finish', cleanup);
-    stream.pipe(res);
+      throw err;
+    }
   } catch (err) {
-    cleanup();
+    if (abortCtrl.signal.aborted) return;
     console.error('[download]', err?.message || err);
     if (!res.headersSent) {
       res.status(502).json({ error: err?.message || 'Ошибка при скачивании трека' });
+    } else {
+      res.end();
     }
+  } finally {
+    req.off('close', onClose);
   }
 });
 

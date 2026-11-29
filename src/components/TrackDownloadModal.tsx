@@ -33,6 +33,7 @@ import {
   searchRemoteTracks,
   setCustomDownloadApiUrl,
 } from '../services/trackDownloader';
+import { useNetworkSettings } from '../services/networkAccess';
 
 interface Props {
   visible: boolean;
@@ -40,6 +41,7 @@ interface Props {
   onTrackDownloaded: (track: TrackFile) => Promise<void> | void;
   onPlayTrack?: (track: TrackFile) => void;
   onClose: () => void;
+  onOpenSettings?: () => void;
 }
 
 interface DownloadTaskState {
@@ -67,8 +69,10 @@ export const TrackDownloadModal: React.FC<Props> = ({
   onTrackDownloaded,
   onPlayTrack,
   onClose,
+  onOpenSettings,
 }) => {
   const insets = useSafeAreaInsets();
+  const network = useNetworkSettings();
   const panY = useRef(new Animated.Value(SCREEN_H)).current;
 
   const [titleQuery, setTitleQuery] = useState('');
@@ -130,14 +134,14 @@ export const TrackDownloadModal: React.FC<Props> = ({
     }).start();
 
     // Тихо «прогреваем» Render-инстанс при открытии окна
-    if (cfg.baseUrl) {
+    if (cfg.baseUrl && network.internetAccessEnabled) {
       checkDownloadBackendHealth()
         .then((ok) => {
           if (mountedRef.current) setHealthStatus(ok ? 'ok' : 'idle');
         })
         .catch(() => {});
     }
-  }, [visible, panY]);
+  }, [visible, panY, network.internetAccessEnabled]);
 
   const handleClose = useCallback(() => {
     if (debounceRef.current) {
@@ -544,7 +548,11 @@ export const TrackDownloadModal: React.FC<Props> = ({
                   <View style={{ flex: 1 }}>
                     <Text style={styles.title}>Скачать треки</Text>
                     <Text style={styles.subtitle} numberOfLines={1}>
-                      {configuredUrl ? 'Поиск и загрузка в библиотеку' : 'Требуется подключение сервера'}
+                      {!network.internetAccessEnabled
+                        ? 'Доступ к интернету отключён'
+                        : configuredUrl
+                          ? 'Поиск и загрузка в библиотеку'
+                          : 'Требуется подключение сервера'}
                     </Text>
                   </View>
                 </View>
@@ -558,66 +566,102 @@ export const TrackDownloadModal: React.FC<Props> = ({
                 </View>
               </View>
 
-              {/* Поля ввода: название трека и (опционально) исполнитель */}
-              <View style={styles.inputsStack}>
-                <Glass radius={999} intensity={40} style={styles.inputGlass}>
-                  <View style={styles.inputBox}>
-                    <Ionicons name="search" size={17} color={colors.text3} style={{ marginLeft: 14 }} />
-                    <TextInput
-                      style={styles.input}
-                      placeholder="Название трека…"
-                      placeholderTextColor={colors.text3}
-                      value={titleQuery}
-                      onChangeText={setTitleQuery}
-                      autoFocus={Boolean(configuredUrl)}
-                      autoCorrect={false}
-                      returnKeyType="search"
-                      onSubmitEditing={handleSubmitSearch}
-                      selectionColor={colors.text}
-                    />
-                    {searching ? (
-                      <ActivityIndicator size="small" color={colors.accent} style={{ marginRight: 14 }} />
-                    ) : titleQuery.length > 0 ? (
-                      <PressableScale onPress={() => setTitleQuery('')} hitSlop={10} style={{ marginRight: 12 }}>
-                        <Ionicons name="close-circle" size={18} color={colors.text3} />
-                      </PressableScale>
-                    ) : null}
+              {!network.internetAccessEnabled ? (
+                <View style={styles.offlineContainer}>
+                  <View style={styles.offlineIconBadge}>
+                    <Ionicons name="cloud-offline-outline" size={36} color={colors.text2} />
                   </View>
-                </Glass>
-
-                <Glass radius={999} intensity={32} style={styles.inputGlassSecondary}>
-                  <View style={styles.inputBoxSecondary}>
-                    <Ionicons name="person-outline" size={15} color={colors.text3} style={{ marginLeft: 14 }} />
-                    <TextInput
-                      style={styles.inputSecondary}
-                      placeholder="Исполнитель (необязательно)…"
-                      placeholderTextColor={colors.text3}
-                      value={artistQuery}
-                      onChangeText={setArtistQuery}
-                      autoCorrect={false}
-                      returnKeyType="search"
-                      onSubmitEditing={handleSubmitSearch}
-                      selectionColor={colors.text}
-                    />
-                    {artistQuery.length > 0 && (
-                      <PressableScale onPress={() => setArtistQuery('')} hitSlop={10} style={{ marginRight: 12 }}>
-                        <Ionicons name="close-circle" size={16} color={colors.text3} />
-                      </PressableScale>
-                    )}
-                  </View>
-                </Glass>
-              </View>
-
-              {(results.length > 0 || searching) && (
-                <View style={styles.metaBar}>
-                  <Text style={styles.metaBarText}>
-                    {searching ? 'Ищем треки…' : `Найдено: ${results.length}`}
+                  <Text style={styles.offlineTitle}>Включите в настройках приложения доступ к интернету</Text>
+                  <Text style={styles.offlineSub}>
+                    Поиск и загрузка треков в библиотеку недоступны, пока приложение работает в офлайн-режиме.
                   </Text>
+
+                  {onOpenSettings && (
+                    <PressableScale
+                      onPress={() => {
+                        handleClose();
+                        setTimeout(() => {
+                          onOpenSettings?.();
+                        }, 240);
+                      }}
+                      style={styles.openSettingsPill}
+                      haptic="medium"
+                    >
+                      <Ionicons name="settings-outline" size={16} color={colors.onAccent} style={{ marginRight: 8 }} />
+                      <Text style={styles.openSettingsPillText}>Открыть настройки</Text>
+                    </PressableScale>
+                  )}
+
+                  <PressableScale onPress={handleClose} style={styles.closeOfflinePill} haptic="light">
+                    <Text style={styles.closeOfflinePillText}>Закрыть</Text>
+                  </PressableScale>
                 </View>
+              ) : (
+                <>
+                  {/* Поля ввода: название трека и (опционально) исполнитель */}
+                  <View style={styles.inputsStack}>
+                    <Glass radius={999} intensity={40} style={styles.inputGlass}>
+                      <View style={styles.inputBox}>
+                        <Ionicons name="search" size={17} color={colors.text3} style={{ marginLeft: 14 }} />
+                        <TextInput
+                          style={styles.input}
+                          placeholder="Название трека…"
+                          placeholderTextColor={colors.text3}
+                          value={titleQuery}
+                          onChangeText={setTitleQuery}
+                          autoFocus={Boolean(configuredUrl)}
+                          autoCorrect={false}
+                          returnKeyType="search"
+                          onSubmitEditing={handleSubmitSearch}
+                          selectionColor={colors.text}
+                        />
+                        {searching ? (
+                          <ActivityIndicator size="small" color={colors.accent} style={{ marginRight: 14 }} />
+                        ) : titleQuery.length > 0 ? (
+                          <PressableScale onPress={() => setTitleQuery('')} hitSlop={10} style={{ marginRight: 12 }}>
+                            <Ionicons name="close-circle" size={18} color={colors.text3} />
+                          </PressableScale>
+                        ) : null}
+                      </View>
+                    </Glass>
+
+                    <Glass radius={999} intensity={32} style={styles.inputGlassSecondary}>
+                      <View style={styles.inputBoxSecondary}>
+                        <Ionicons name="person-outline" size={15} color={colors.text3} style={{ marginLeft: 14 }} />
+                        <TextInput
+                          style={styles.inputSecondary}
+                          placeholder="Исполнитель (необязательно)…"
+                          placeholderTextColor={colors.text3}
+                          value={artistQuery}
+                          onChangeText={setArtistQuery}
+                          autoCorrect={false}
+                          returnKeyType="search"
+                          onSubmitEditing={handleSubmitSearch}
+                          selectionColor={colors.text}
+                        />
+                        {artistQuery.length > 0 && (
+                          <PressableScale onPress={() => setArtistQuery('')} hitSlop={10} style={{ marginRight: 12 }}>
+                            <Ionicons name="close-circle" size={16} color={colors.text3} />
+                          </PressableScale>
+                        )}
+                      </View>
+                    </Glass>
+                  </View>
+
+                  {(results.length > 0 || searching) && (
+                    <View style={styles.metaBar}>
+                      <Text style={styles.metaBarText}>
+                        {searching ? 'Ищем треки…' : `Найдено: ${results.length}`}
+                      </Text>
+                    </View>
+                  )}
+                </>
               )}
             </View>
 
-            <View style={styles.dividerWrap} pointerEvents="none">
+            {network.internetAccessEnabled && (
+              <>
+                <View style={styles.dividerWrap} pointerEvents="none">
               <LinearGradient
                 start={{ x: 0, y: 0 }}
                 end={{ x: 1, y: 0 }}
@@ -683,7 +727,9 @@ export const TrackDownloadModal: React.FC<Props> = ({
                 </View>
               }
             />
-          </KeyboardAvoidingView>
+          </>
+        )}
+      </KeyboardAvoidingView>
         </Animated.View>
       </View>
     </Modal>
@@ -1050,5 +1096,68 @@ const styles = StyleSheet.create({
     fontSize: 13,
     fontWeight: '700',
     color: colors.onAccent,
+  },
+  offlineContainer: {
+    flex: 1,
+    alignItems: 'center',
+    justifyContent: 'center',
+    paddingHorizontal: 32,
+    paddingTop: 48,
+    paddingBottom: 48,
+  },
+  offlineIconBadge: {
+    width: 80,
+    height: 80,
+    borderRadius: 999,
+    backgroundColor: 'rgba(255,255,255,0.06)',
+    borderWidth: 1,
+    borderColor: 'rgba(255,255,255,0.12)',
+    alignItems: 'center',
+    justifyContent: 'center',
+    marginBottom: 20,
+  },
+  offlineTitle: {
+    ...type.headline,
+    fontSize: 18,
+    color: colors.text,
+    textAlign: 'center',
+    lineHeight: 25,
+    marginBottom: 10,
+  },
+  offlineSub: {
+    ...type.caption,
+    fontSize: 13,
+    color: colors.text3,
+    textAlign: 'center',
+    lineHeight: 20,
+    marginBottom: 28,
+  },
+  openSettingsPill: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'center',
+    paddingHorizontal: 28,
+    paddingVertical: 14,
+    borderRadius: 999,
+    backgroundColor: colors.accent,
+    marginBottom: 12,
+  },
+  openSettingsPillText: {
+    fontSize: 14,
+    fontWeight: '700',
+    color: colors.onAccent,
+  },
+  closeOfflinePill: {
+    paddingHorizontal: 26,
+    paddingVertical: 12,
+    borderRadius: 999,
+    backgroundColor: 'rgba(255,255,255,0.08)',
+    borderWidth: 1,
+    borderColor: 'rgba(255,255,255,0.12)',
+  },
+  closeOfflinePillText: {
+    fontSize: 13,
+    fontWeight: '600',
+    color: colors.text2,
   },
 });

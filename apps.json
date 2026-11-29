@@ -16,6 +16,14 @@
       "tintColor": "1ED760",
       "versions": [
         {
+          "version": "1.3.4",
+          "date": "2026-11-29",
+          "downloadURL": "https://github.com/woutype/WouFY.no/releases/download/v1.3.4/woufy.ipa",
+          "apkDownloadURL": "https://github.com/woutype/WouFY.no/releases/download/v1.3.4/woufy.apk",
+          "localizedDescription": "Мгновенное скачивание треков без задержек (1-3 сек), капсульный режим офлайн с выборочным доступом к текстам, оптимизация кэша и чистый ID3v2.3 теггер",
+          "size": 12500000
+        },
+        {
           "version": "1.3.3",
           "date": "2026-11-22",
           "downloadURL": "https://github.com/woutype/WouFY.no/releases/download/v1.3.3/woufy.ipa",

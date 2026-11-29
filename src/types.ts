@@ -83,3 +83,13 @@ export const DEFAULT_FX: FxSettings = {
 /** Скорость/высота тона для Slowed и Speed Up (как в «slowed + reverb» и nightcore: темп и тон меняются вместе) */
 export const SLOWED_RATE = 0.85;
 export const SPEEDUP_RATE = 1.25;
+
+export interface NetworkSettings {
+  internetAccessEnabled: boolean;
+  lyricsOnlyInternet: boolean;
+}
+
+export const DEFAULT_NETWORK: NetworkSettings = {
+  internetAccessEnabled: true,
+  lyricsOnlyInternet: false,
+};

@@ -25,6 +25,7 @@ import { fxDiagnostics } from '../services/fxPlayer';
 import { getStorageStats, purgeStorage, formatBytes, StorageInfo } from '../services/storageService';
 import { loadCachedTracks } from '../services/library';
 import { CURRENT_VERSION, installUpdate, UpdateInfo } from '../services/updateService';
+import { updateNetworkSettings, useNetworkSettings } from '../services/networkAccess';
 
 interface Props {
   visible: boolean;
@@ -129,6 +130,7 @@ export const SettingsModal: React.FC<Props> = ({
   onCheckUpdate,
 }) => {
   const [render, setRender] = useState(visible);
+  const network = useNetworkSettings();
   const y = useRef(new Animated.Value(SHEET_H + 100)).current;
   const fade = useRef(new Animated.Value(0)).current;
   const [scanning, setScanning] = useState(false);
@@ -243,6 +245,11 @@ export const SettingsModal: React.FC<Props> = ({
 
   const handleCheckUpdate = async () => {
     if (checkingUpdate || !onCheckUpdate) return;
+    if (!network.internetAccessEnabled) {
+      setUpdateNote('Включите доступ к интернету в настройках');
+      Haptics.notificationAsync(Haptics.NotificationFeedbackType.Warning);
+      return;
+    }
     setCheckingUpdate(true);
     setUpdateNote('');
     Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light);
@@ -499,8 +506,45 @@ export const SettingsModal: React.FC<Props> = ({
               />
             </View>
 
+            {/* ───── Сеть и офлайн ───── */}
+            <Text style={[styles.section, { marginTop: 24, marginBottom: 10 }]}>Сеть и офлайн</Text>
+            <ToggleRow
+              title="Доступ к интернету"
+              desc="Поиск и скачивание треков, обложки, фото артистов и обновления"
+              value={network.internetAccessEnabled}
+              onChange={(v) => {
+                Haptics.selectionAsync();
+                smooth();
+                updateNetworkSettings({ internetAccessEnabled: v });
+              }}
+            />
+            {!network.internetAccessEnabled && (
+              <View style={{ marginTop: 10 }}>
+                <Glass radius={999} style={{ marginBottom: 6 }}>
+                  <View style={{ paddingHorizontal: 16, paddingVertical: 4 }}>
+                    <ToggleRow
+                      title="Только загрузка текста"
+                      desc="Разрешить поиск текстов песен в базе LRCLIB"
+                      value={network.lyricsOnlyInternet}
+                      onChange={(v) => {
+                        Haptics.selectionAsync();
+                        smooth();
+                        updateNetworkSettings({ lyricsOnlyInternet: v });
+                      }}
+                      sub
+                    />
+                  </View>
+                </Glass>
+                <Text style={styles.note}>
+                  {network.lyricsOnlyInternet
+                    ? 'Офлайн-режим: доступ к сети разрешён только для текстов песен (LRCLIB). Скачивание треков и обложек отключено.'
+                    : 'Полный офлайн-режим: все сетевые запросы приложения полностью отключены.'}
+                </Text>
+              </View>
+            )}
+
             {/* ───── Библиотека ───── */}
-            <Text style={[styles.section, { marginTop: 30, marginBottom: 10 }]}>Библиотека</Text>
+            <Text style={[styles.section, { marginTop: 26, marginBottom: 10 }]}>Библиотека</Text>
             <Glass radius={999} style={{ marginBottom: 16 }}>
               <View style={[styles.row, { paddingVertical: 14, paddingHorizontal: 20 }]}>
                 <View style={styles.info}>

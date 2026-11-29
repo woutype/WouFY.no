@@ -2,6 +2,7 @@ import * as FileSystem from 'expo-file-system/legacy';
 import { TrackFile } from '../types';
 import { DATA_DIR, LEGACY_DIR } from './library';
 import { parseAudioTags } from './id3Parser';
+import { isLyricsOnlineAllowed } from './networkAccess';
 
 export interface LyricLine {
   /** начало строки, сек */
@@ -422,6 +423,7 @@ function lyricsOverlap(a: string, b: string): number {
  * кандидаты оцениваются по длительности, названию и артисту; берётся лучший, а не первый попавшийся.
  */
 export async function fetchOnlineLyrics(track: TrackFile, duration: number): Promise<OnlineLyrics | null> {
+  if (!isLyricsOnlineAllowed()) return null;
   const { cleanTitle, cleanArtist } = cleanQuery(track.title, track.artist);
   if (!cleanTitle) return null;
   const dur = duration > 0 ? duration : 0;
@@ -569,7 +571,7 @@ export async function loadLyrics(track: TrackFile, duration: number, allowOnline
   if (curated) return curated;
 
   let onlinePlain: string | undefined;
-  if (allowOnline) {
+  if (allowOnline && isLyricsOnlineAllowed()) {
     try {
       const online = await fetchOnlineLyrics(track, duration);
       if (online?.synced) {

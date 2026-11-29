@@ -11,6 +11,10 @@ on:
       - 'render.yaml'
       - '**/*.md'
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
 env:
   EXPO_PUBLIC_DOWNLOAD_API_URL: ${{ secrets.EXPO_PUBLIC_DOWNLOAD_API_URL }}
   EXPO_PUBLIC_DOWNLOAD_API_KEY: ${{ secrets.EXPO_PUBLIC_DOWNLOAD_API_KEY }}
@@ -37,6 +41,17 @@ jobs:
         with:
           node-version: 20
           cache: 'npm'
+      - name: Cache CocoaPods & SwiftPM
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cocoapods
+            ~/Library/Caches/CocoaPods
+            ~/Library/Caches/ReactNative
+            ~/Library/Caches/org.swift.swiftpm
+          key: ${{ runner.os }}-ios-build-cache-${{ hashFiles('package-lock.json') }}
+          restore-keys: |
+            ${{ runner.os }}-ios-build-cache-
       - run: npm ci
       - name: Unique build number (иначе iOS не обновляет иконку при установке поверх)
         run: |
@@ -118,21 +133,15 @@ jobs:
           '
       - name: Prebuild Android project
         run: npx expo prebuild --platform android --clean
-      - name: Cache Gradle caches
-        uses: actions/cache@v4
+      - name: Setup Gradle
+        uses: gradle/actions/setup-gradle@v4
         with:
-          path: |
-            ~/.gradle/caches
-            ~/.gradle/wrapper
-            android/.gradle
-          key: ${{ runner.os }}-gradle-${{ hashFiles('android/**/build.gradle*', 'android/**/gradle.properties') }}
-          restore-keys: |
-            ${{ runner.os }}-gradle-
+          cache-read-only: false
       - name: Assemble release APK
         run: |
           cd android
           chmod +x gradlew
-          ./gradlew assembleRelease --no-daemon
+          ./gradlew assembleRelease --no-daemon --build-cache
       - name: Collect APK
         run: |
           APK_PATH=$(find android/app/build/outputs/apk/release -name "*.apk" | head -n 1)

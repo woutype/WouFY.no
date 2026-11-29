@@ -1,5 +1,6 @@
 import * as FileSystem from 'expo-file-system/legacy';
 import { DATA_DIR } from './library';
+import { isInternetAccessEnabled } from './networkAccess';
 
 export interface OnlineCoverResult {
   thumbnailUrl: string;
@@ -19,6 +20,7 @@ function hash(str: string): string {
  * Поиск обложек высокого разрешения через публичный iTunes Search API (1000x1000)
  */
 export async function searchOnlineCovers(artist: string, title: string): Promise<OnlineCoverResult[]> {
+  if (!isInternetAccessEnabled()) return [];
   try {
     const cleanArtist = artist.replace(/[\/\\]/g, ' ').trim();
     const cleanTitle = title.replace(/\(.*?\)|\[.*?\]/g, '').trim();
@@ -66,6 +68,7 @@ export async function downloadCoverToCache(
   remoteUrlOrUrls: string | (string | undefined)[],
   trackId: string
 ): Promise<string | null> {
+  if (!isInternetAccessEnabled()) return null;
   const urls = (Array.isArray(remoteUrlOrUrls) ? remoteUrlOrUrls : [remoteUrlOrUrls]).filter(
     (u): u is string => typeof u === 'string' && /^https?:\/\//i.test(u.trim())
   );

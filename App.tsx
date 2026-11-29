@@ -30,6 +30,7 @@ import { SettingsModal } from './src/components/SettingsModal';
 import { statsService } from './src/services/statsService';
 import { splitArtists } from './src/services/queueOrder';
 import { checkForUpdate, UpdateInfo } from './src/services/updateService';
+import { isInternetAccessEnabled, syncNetworkSettingsFromState } from './src/services/networkAccess';
 
 const subscribeBpm = (cb: () => void) => bpmService.subscribe(cb);
 
@@ -144,6 +145,9 @@ function Root() {
       setFxState(fxSettings);
       engine.setFx(fxSettings);
       setHapticsOn(Boolean(st.musicHaptics));
+      if (st.network) {
+        syncNetworkSettingsFromState(st.network);
+      }
 
       if (st.repeat) engine.setRepeat(st.repeat);
 
@@ -260,7 +264,7 @@ function Root() {
   }, []);
 
   useEffect(() => {
-    if (!ready) return;
+    if (!ready || !isInternetAccessEnabled()) return;
     const timer = setTimeout(() => {
       checkForUpdate(true)
         .then((info) => {
@@ -552,6 +556,7 @@ function Root() {
               await rescan();
             }}
             onTrackDownloaded={handleTrackDownloaded}
+            onOpenSettings={() => setShowSettings(true)}
             bottomPad={bottomPad}
             scrollToCurrentTrigger={scrollToCurrentTrigger}
             onGestureActiveChange={(active) => setSheetScrollEnabled(!active)}

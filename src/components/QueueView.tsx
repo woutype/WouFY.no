@@ -568,6 +568,7 @@ interface Props {
   bottomPad: number;
   scrollToCurrentTrigger?: number;
   onGestureActiveChange?: (active: boolean) => void;
+  onOpenSettings?: () => void;
 }
 
 interface DragState {
@@ -606,6 +607,7 @@ export const QueueView: React.FC<Props> = ({
   bottomPad,
   scrollToCurrentTrigger,
   onGestureActiveChange,
+  onOpenSettings,
 }) => {
   const listRef = useRef<FlatList<{ track: TrackFile; qi: number }>>(null);
   const [listH, setListH] = useState(600);
@@ -1371,6 +1373,7 @@ export const QueueView: React.FC<Props> = ({
             }
           }}
           onClose={() => setShowDownloadModal(false)}
+          onOpenSettings={onOpenSettings}
         />
       </View>
 
