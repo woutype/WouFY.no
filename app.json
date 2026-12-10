@@ -2,7 +2,7 @@
   "expo": {
     "name": "Woufy",
     "slug": "woufy",
-    "version": "1.4.2",
+    "version": "1.4.3",
     "orientation": "portrait",
     "icon": "./assets/icon.png",
     "userInterfaceStyle": "dark",
@@ -25,7 +25,7 @@
           "altstore"
         ]
       },
-      "buildNumber": "1038"
+      "buildNumber": "1039"
     },
     "android": {
       "package": "com.woufy.player",
@@ -46,7 +46,7 @@
         "android.permission.WAKE_LOCK",
         "android.permission.REQUEST_INSTALL_PACKAGES"
       ],
-      "versionCode": 1038
+      "versionCode": 1039
     },
     "web": {
       "favicon": "./assets/favicon.png"

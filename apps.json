@@ -16,6 +16,14 @@
       "tintColor": "1ED760",
       "versions": [
         {
+          "version": "1.4.3",
+          "date": "2026-12-10",
+          "downloadURL": "https://github.com/woutype/WouFY.no/releases/download/v1.4.3/woufy.ipa",
+          "apkDownloadURL": "https://github.com/woutype/WouFY.no/releases/download/v1.4.3/woufy.apk",
+          "localizedDescription": "Полноценное плавное перетаскивание треков с парящей стеклянной карточкой и автопрокруткой перенесено в «Очередь» (и на 3D-карточку плеера), а в «Треках» убрано лишнее вертикальное перетаскивание с сохранением свайпа влево «Следующим»",
+          "size": 12620000
+        },
+        {
           "version": "1.4.2",
           "date": "2026-12-10",
           "downloadURL": "https://github.com/woutype/WouFY.no/releases/download/v1.4.2/woufy.ipa",

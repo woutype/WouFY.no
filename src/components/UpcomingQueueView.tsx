@@ -1,8 +1,9 @@
-import React, { useCallback, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Animated,
   Easing,
   FlatList,
+  LayoutAnimation,
   PanResponder,
   StyleSheet,
   Text,
@@ -32,68 +33,82 @@ interface Props {
   compact?: boolean;
 }
 
+interface UpcomingEntry {
+  track: TrackFile;
+  queueIndex: number;
+  isUpNext: boolean;
+}
+
 type QueueRowItem =
   | { kind: 'header'; key: string; title: string; count?: number; accent?: boolean }
-  | { kind: 'track'; key: string; track: TrackFile; queueIndex: number; isUpNext: boolean };
+  | { kind: 'track'; key: string; track: TrackFile; queueIndex: number; upIdx: number; isUpNext: boolean };
 
 const SWIPE_THRESHOLD = 46;
-const ROW_STEP = 60;
+const ROW_H_FULL = 62;
+const ROW_H_COMPACT = 51;
+const HEADER_H_FULL = 32;
+const HEADER_H_COMPACT = 26;
 
 const QueueHandleRow: React.FC<{
   track: TrackFile;
   queueIndex: number;
-  totalLen: number;
-  minMoveIndex: number;
+  upIdx: number;
   isUpNext: boolean;
   compact: boolean;
+  canDrag: boolean;
+  hidden: boolean;
+  hasActiveDrag: boolean;
   onSelectTrack: (queueIndex: number, track: TrackFile) => void;
   onEnqueueNext: (track: TrackFile) => void;
-  onMove?: (from: number, to: number) => void;
+  onDragStart: (upIdx: number) => void;
+  onDragMove: (dy: number) => void;
+  onDragEnd: () => void;
   onGestureActiveChange?: (active: boolean) => void;
-  onDragActiveChange?: (dragging: boolean) => void;
 }> = React.memo(
   ({
     track,
     queueIndex,
-    totalLen,
-    minMoveIndex,
+    upIdx,
     isUpNext,
     compact,
+    canDrag,
+    hidden,
+    hasActiveDrag,
     onSelectTrack,
     onEnqueueNext,
-    onMove,
+    onDragStart,
+    onDragMove,
+    onDragEnd,
     onGestureActiveChange,
-    onDragActiveChange,
   }) => {
     const swipeX = useRef(new Animated.Value(0)).current;
     const swipeProg = useRef(new Animated.Value(0)).current;
-    const dragY = useRef(new Animated.Value(0)).current;
     const modeRef = useRef<'none' | 'swipe' | 'drag'>('none');
     const armed = useRef(false);
-    const liveIdx = useRef(queueIndex);
-    const stepOriginY = useRef(0);
 
     const cbRef = useRef({
       track,
       queueIndex,
-      totalLen,
-      minMoveIndex,
+      upIdx,
+      canDrag,
       onSelectTrack,
       onEnqueueNext,
-      onMove,
+      onDragStart,
+      onDragMove,
+      onDragEnd,
       onGestureActiveChange,
-      onDragActiveChange,
     });
     cbRef.current = {
       track,
       queueIndex,
-      totalLen,
-      minMoveIndex,
+      upIdx,
+      canDrag,
       onSelectTrack,
       onEnqueueNext,
-      onMove,
+      onDragStart,
+      onDragMove,
+      onDragEnd,
       onGestureActiveChange,
-      onDragActiveChange,
     };
 
     const handleRowPress = useCallback(() => {
@@ -102,44 +117,40 @@ const QueueHandleRow: React.FC<{
 
     const resetSwipe = () => {
       cbRef.current.onGestureActiveChange?.(false);
-      cbRef.current.onDragActiveChange?.(false);
       Animated.parallel([
         Animated.spring(swipeX, { toValue: 0, damping: 20, stiffness: 280, mass: 0.7, useNativeDriver: true }),
         Animated.spring(swipeProg, { toValue: 0, damping: 20, stiffness: 280, mass: 0.7, useNativeDriver: true }),
-        Animated.spring(dragY, { toValue: 0, damping: 20, stiffness: 280, mass: 0.7, useNativeDriver: true }),
       ]).start();
     };
 
-    // Захват на касании ручки (onStartShouldSetPanResponderCapture) гарантирует,
-    // что горизонтальный пейджер SheetPanel НИКОГДА не перехватит свайп строки!
+    // Захват на касании ручки гарантирует, что горизонтальный пейджер SheetPanel не перехватит жест
     const handlePan = useRef(
       PanResponder.create({
         onStartShouldSetPanResponder: () => true,
         onStartShouldSetPanResponderCapture: () => true,
-        onMoveShouldSetPanResponder: () => true,
+        onMoveShouldSetPanResponder: (_, g) => Math.abs(g.dy) > 2 || g.dx < -3,
         onPanResponderTerminationRequest: () => false,
         onPanResponderGrant: () => {
           modeRef.current = 'none';
           armed.current = false;
-          liveIdx.current = cbRef.current.queueIndex;
-          stepOriginY.current = 0;
           cbRef.current.onGestureActiveChange?.(true);
         },
         onPanResponderMove: (_, g) => {
           if (modeRef.current === 'none') {
-            if (g.dx < -5 && Math.abs(g.dx) > Math.abs(g.dy) * 1.1) {
+            if (g.dx < -6 && Math.abs(g.dx) > Math.abs(g.dy) * 1.15) {
               modeRef.current = 'swipe';
               Haptics.selectionAsync();
-            } else if (cbRef.current.onMove && Math.abs(g.dy) > 6) {
+            } else if (cbRef.current.canDrag && Math.abs(g.dy) > 5) {
               modeRef.current = 'drag';
-              cbRef.current.onDragActiveChange?.(true);
-              Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light);
+              cbRef.current.onDragStart(cbRef.current.upIdx);
             } else {
               return;
             }
           }
 
-          if (modeRef.current === 'swipe') {
+          if (modeRef.current === 'drag') {
+            cbRef.current.onDragMove(g.dy);
+          } else if (modeRef.current === 'swipe') {
             const clampedX = Math.max(-120, Math.min(0, g.dx));
             const prog = Math.min(1, Math.max(0, -clampedX / SWIPE_THRESHOLD));
             swipeX.setValue(clampedX * 0.86);
@@ -151,26 +162,16 @@ const QueueHandleRow: React.FC<{
               armed.current = false;
               Haptics.selectionAsync();
             }
-          } else if (modeRef.current === 'drag') {
-            const relDy = g.dy - stepOriginY.current;
-            dragY.setValue(Math.max(-28, Math.min(28, relDy * 0.45)));
-            if (Math.abs(relDy) >= ROW_STEP * 0.65) {
-              const dir = relDy > 0 ? 1 : -1;
-              const cur = liveIdx.current;
-              const next = Math.max(cbRef.current.minMoveIndex, Math.min(cbRef.current.totalLen - 1, cur + dir));
-              if (next !== cur) {
-                cbRef.current.onMove?.(cur, next);
-                liveIdx.current = next;
-                stepOriginY.current += dir * ROW_STEP * 0.65;
-                dragY.setValue(0);
-                Haptics.selectionAsync();
-              }
-            }
           }
         },
         onPanResponderRelease: (_, g) => {
           const m = modeRef.current;
           modeRef.current = 'none';
+          if (m === 'drag') {
+            cbRef.current.onGestureActiveChange?.(false);
+            cbRef.current.onDragEnd();
+            return;
+          }
           if (m === 'swipe') {
             const ready = -g.dx >= SWIPE_THRESHOLD || (g.dx < -22 && g.vx < -0.35);
             if (ready) {
@@ -189,7 +190,16 @@ const QueueHandleRow: React.FC<{
           }
           resetSwipe();
         },
-        onPanResponderTerminate: resetSwipe,
+        onPanResponderTerminate: () => {
+          const m = modeRef.current;
+          modeRef.current = 'none';
+          if (m === 'drag') {
+            cbRef.current.onGestureActiveChange?.(false);
+            cbRef.current.onDragEnd();
+          } else {
+            resetSwipe();
+          }
+        },
       })
     ).current;
 
@@ -209,7 +219,7 @@ const QueueHandleRow: React.FC<{
     const artSize = compact ? 38 : 44;
 
     return (
-      <View style={[styles.rowWrap, compact && styles.rowWrapCompact]}>
+      <View style={[styles.rowWrap, compact && styles.rowWrapCompact, hidden && styles.rowHidden]}>
         <Animated.View
           pointerEvents="none"
           style={[
@@ -220,8 +230,14 @@ const QueueHandleRow: React.FC<{
           <Text style={styles.swipeHintText}>Следующим</Text>
         </Animated.View>
 
-        <Animated.View style={[styles.rowInner, { transform: [{ translateX: swipeX }, { translateY: dragY }] }]}>
-          <PressableScale onPress={handleRowPress} scaleTo={0.985} haptic="light" style={styles.rowMain}>
+        <Animated.View style={[styles.rowInner, { transform: [{ translateX: swipeX }] }]}>
+          <PressableScale
+            onPress={handleRowPress}
+            scaleTo={0.985}
+            haptic="light"
+            style={styles.rowMain}
+            disabled={hasActiveDrag}
+          >
             <CoverArt uri={track.artworkUri} size={artSize} radius={artSize / 2} />
             <View style={styles.rowText}>
               <Text style={[styles.rowTitle, compact && styles.rowTitleCompact]} numberOfLines={1}>
@@ -272,45 +288,71 @@ export const UpcomingQueueView: React.FC<Props> = React.memo(({
   bottomPad = 24,
   compact = false,
 }) => {
-  const [isDragging, setIsDragging] = useState(false);
+  const listRef = useRef<FlatList<QueueRowItem>>(null);
   const currentTrack = currentIndex >= 0 ? queue[currentIndex] : undefined;
 
-  const items = useMemo<QueueRowItem[]>(() => {
-    const out: QueueRowItem[] = [];
-    const n = queue.length;
-    if (n === 0 || currentIndex < 0) return out;
+  const rowStep = compact ? ROW_H_COMPACT : ROW_H_FULL;
+  const headerH = compact ? HEADER_H_COMPACT : HEADER_H_FULL;
+  const listTop = compact ? 2 : 4;
+  const padBottom = compact ? 12 : bottomPad;
 
+  const computedUpcoming = useMemo<UpcomingEntry[]>(() => {
+    const n = queue.length;
+    if (n === 0 || currentIndex < 0) return [];
     const afterCur = queue.slice(currentIndex + 1).map((track, i) => ({
       track,
       queueIndex: currentIndex + 1 + i,
+      isUpNext: false,
     }));
-
     const wrapped =
       repeat === 'all' && currentIndex > 0
         ? queue.slice(0, currentIndex).map((track, i) => ({
             track,
             queueIndex: i,
+            isUpNext: false,
           }))
         : [];
-
-    const allUpcoming = [...afterCur, ...wrapped];
+    const all = [...afterCur, ...wrapped];
     const clampedUpNext = Math.min(upNextCount, afterCur.length);
+    for (let i = 0; i < clampedUpNext; i++) all[i].isUpNext = true;
+    return all;
+  }, [queue, currentIndex, upNextCount, repeat]);
 
-    if (clampedUpNext > 0) {
-      out.push({ kind: 'header', key: 'hdr-upnext', title: 'Поставлены следующими', count: clampedUpNext, accent: true });
-      for (let i = 0; i < clampedUpNext; i++) {
-        const entry = allUpcoming[i];
+  const [drag, setDrag] = useState<{ id: string } | null>(null);
+  const [localUpcoming, setLocalUpcoming] = useState<UpcomingEntry[]>(computedUpcoming);
+  const guardUntil = useRef(0);
+
+  useEffect(() => {
+    if (drag) return;
+    const wait = guardUntil.current - Date.now();
+    if (wait > 0) {
+      const t = setTimeout(() => setLocalUpcoming(computedUpcoming), wait + 20);
+      return () => clearTimeout(t);
+    }
+    setLocalUpcoming(computedUpcoming);
+  }, [computedUpcoming, drag]);
+
+  const items = useMemo<QueueRowItem[]>(() => {
+    const out: QueueRowItem[] = [];
+    if (localUpcoming.length === 0) return out;
+
+    const upCount = localUpcoming.filter((e) => e.isUpNext).length;
+    if (upCount > 0) {
+      out.push({ kind: 'header', key: 'hdr-upnext', title: 'Поставлены следующими', count: upCount, accent: true });
+      for (let i = 0; i < upCount; i++) {
+        const entry = localUpcoming[i];
         out.push({
           kind: 'track',
           key: `up-${entry.track.id}-${entry.queueIndex}`,
           track: entry.track,
           queueIndex: entry.queueIndex,
+          upIdx: i,
           isUpNext: true,
         });
       }
     }
 
-    const rest = allUpcoming.slice(clampedUpNext);
+    const rest = localUpcoming.slice(upCount);
     if (rest.length > 0) {
       const restTitle =
         repeat === 'one'
@@ -319,21 +361,232 @@ export const UpcomingQueueView: React.FC<Props> = React.memo(({
           ? 'Далее (вперемешку)'
           : 'Далее по очереди';
       out.push({ kind: 'header', key: 'hdr-rest', title: restTitle, count: rest.length });
-      for (const entry of rest) {
+      rest.forEach((entry, idx) => {
         out.push({
           kind: 'track',
           key: `q-${entry.track.id}-${entry.queueIndex}`,
           track: entry.track,
           queueIndex: entry.queueIndex,
+          upIdx: upCount + idx,
           isUpNext: false,
         });
-      }
+      });
     }
 
     return out;
-  }, [queue, currentIndex, upNextCount, shuffle, repeat]);
+  }, [localUpcoming, shuffle, repeat]);
 
-  const minMoveIndex = Math.min(queue.length - 1, currentIndex + 1);
+  /* ───────── Плавное перетаскивание (оверлей + LayoutAnimation + автопрокрутка) ───────── */
+  const scrollY = useRef(0);
+  const dragInfo = useRef<{
+    active: boolean;
+    from: number;
+    hover: number;
+    fromQi: number;
+    startTop: number;
+    dy: number;
+    top: number;
+    listH: number;
+    base: UpcomingEntry[];
+  }>({ active: false, from: -1, hover: -1, fromQi: -1, startTop: 0, dy: 0, top: 0, listH: 400, base: [] });
+  const overlayY = useRef(new Animated.Value(0)).current;
+  const overlayScale = useRef(new Animated.Value(1)).current;
+  const autoRaf = useRef<number | null>(null);
+
+  const localRef = useRef(localUpcoming);
+  localRef.current = localUpcoming;
+  const itemsRef = useRef(items);
+  itemsRef.current = items;
+  const geomRef = useRef({ rowStep, headerH, listTop, padBottom, compact });
+  geomRef.current = { rowStep, headerH, listTop, padBottom, compact };
+  const onMoveRef = useRef(onMove);
+  onMoveRef.current = onMove;
+
+  /** Точная Y-координата начала слота upIdx в контенте списка (учитывает заголовки секций) */
+  const topForUpIdx = (listItems: QueueRowItem[], targetUpIdx: number): number => {
+    const g = geomRef.current;
+    let y = g.listTop;
+    for (const it of listItems) {
+      if (it.kind === 'header') {
+        y += g.headerH;
+      } else {
+        if (it.upIdx === targetUpIdx) return y;
+        y += g.rowStep;
+      }
+    }
+    return y;
+  };
+
+  /** Ближайший слот upIdx для текущей Y-координаты в контенте */
+  const upIdxAtContentY = (listItems: QueueRowItem[], contentY: number): number => {
+    const g = geomRef.current;
+    let y = g.listTop;
+    let bestIdx = 0;
+    let bestDist = Infinity;
+    for (const it of listItems) {
+      if (it.kind === 'header') {
+        y += g.headerH;
+      } else {
+        const dist = Math.abs(contentY - y);
+        if (dist < bestDist) {
+          bestDist = dist;
+          bestIdx = it.upIdx;
+        }
+        y += g.rowStep;
+      }
+    }
+    return bestIdx;
+  };
+
+  const totalContentH = (listItems: QueueRowItem[]): number => {
+    const g = geomRef.current;
+    let h = g.listTop + g.padBottom;
+    for (const it of listItems) h += it.kind === 'header' ? g.headerH : g.rowStep;
+    return h;
+  };
+
+  const updateHover = useCallback(() => {
+    const d = dragInfo.current;
+    if (!d.active) return;
+    const g = geomRef.current;
+    const minTop = g.listTop - g.rowStep * 0.4;
+    const maxTop = d.listH - g.rowStep * 0.6;
+    const top = Math.max(minTop, Math.min(maxTop, d.startTop + d.dy));
+    d.top = top;
+    overlayY.setValue(top);
+
+    const contentY = top + scrollY.current;
+    const hover = upIdxAtContentY(itemsRef.current, contentY);
+    if (hover !== d.hover && hover >= 0 && hover < d.base.length) {
+      d.hover = hover;
+      Haptics.selectionAsync();
+      LayoutAnimation.configureNext(
+        LayoutAnimation.create(190, LayoutAnimation.Types.easeInEaseOut, LayoutAnimation.Properties.opacity)
+      );
+      const next = [...d.base];
+      const [mv] = next.splice(d.from, 1);
+      // Сохраняем секционный флаг целевого слота для чистого визуального перехода
+      const targetIsUpNext = d.base[hover]?.isUpNext ?? false;
+      next.splice(hover, 0, { ...mv, isUpNext: targetIsUpNext });
+      setLocalUpcoming(next);
+    }
+  }, [overlayY]);
+
+  const stopAuto = useCallback(() => {
+    if (autoRaf.current !== null) cancelAnimationFrame(autoRaf.current);
+    autoRaf.current = null;
+  }, []);
+
+  const startAuto = useCallback(() => {
+    if (autoRaf.current !== null) return;
+    const ZONE = geomRef.current.compact ? 56 : 92;
+    const MAX_SPEED = geomRef.current.compact ? 11 : 17;
+    const loop = () => {
+      const d = dragInfo.current;
+      if (!d.active) {
+        autoRaf.current = null;
+        return;
+      }
+      const g = geomRef.current;
+      const top = d.startTop + d.dy;
+      const visibleH = d.listH - (g.compact ? 8 : g.padBottom * 0.75);
+      let k = 0;
+      if (top < ZONE) k = -Math.min(1, (ZONE - top) / ZONE);
+      else if (top > visibleH - g.rowStep - ZONE) k = Math.min(1, (top - (visibleH - g.rowStep - ZONE)) / ZONE);
+      if (k !== 0) {
+        const eased = Math.sign(k) * Math.pow(Math.abs(k), 1.6);
+        const maxScroll = Math.max(0, totalContentH(itemsRef.current) - d.listH);
+        const next = Math.max(0, Math.min(maxScroll, scrollY.current + eased * MAX_SPEED));
+        if (next !== scrollY.current) {
+          scrollY.current = next;
+          listRef.current?.scrollToOffset({ offset: next, animated: false });
+          updateHover();
+        }
+      }
+      autoRaf.current = requestAnimationFrame(loop);
+    };
+    autoRaf.current = requestAnimationFrame(loop);
+  }, [updateHover]);
+
+  useEffect(() => stopAuto, [stopAuto]);
+
+  const onDragStart = useCallback(
+    (from: number) => {
+      const list = localRef.current;
+      if (from < 0 || from >= list.length) return;
+      Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Medium);
+      const startTop = topForUpIdx(itemsRef.current, from) - scrollY.current;
+      dragInfo.current = {
+        ...dragInfo.current,
+        active: true,
+        from,
+        hover: from,
+        fromQi: list[from].queueIndex,
+        startTop,
+        dy: 0,
+        top: startTop,
+        base: list,
+      };
+      overlayY.stopAnimation();
+      overlayY.setValue(startTop);
+      overlayScale.setValue(1);
+      Animated.spring(overlayScale, { toValue: 1.03, damping: 20, stiffness: 320, mass: 0.5, useNativeDriver: true }).start();
+      setDrag({ id: list[from].track.id });
+      startAuto();
+    },
+    [overlayY, overlayScale, startAuto]
+  );
+
+  const onDragMove = useCallback(
+    (dy: number) => {
+      const d = dragInfo.current;
+      if (!d.active) return;
+      d.dy = dy;
+      updateHover();
+    },
+    [updateHover]
+  );
+
+  const onDragEnd = useCallback(() => {
+    stopAuto();
+    const d = dragInfo.current;
+    if (!d.active) return;
+    d.active = false;
+    Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light);
+    const { from, hover, fromQi, base } = d;
+    const finalTop = topForUpIdx(itemsRef.current, hover) - scrollY.current;
+    const dist = Math.abs(finalTop - d.top);
+    const SETTLE_MS = dist < 2 ? 0 : Math.round(Math.min(150, 70 + dist * 0.45));
+
+    let finished = false;
+    const finalize = () => {
+      if (finished) return;
+      finished = true;
+      guardUntil.current = Date.now() + 600;
+      if (hover !== from && base[hover]) {
+        onMoveRef.current?.(fromQi, base[hover].queueIndex);
+      }
+      setDrag(null);
+    };
+
+    overlayScale.stopAnimation();
+    overlayY.stopAnimation();
+    if (SETTLE_MS === 0) {
+      overlayScale.setValue(1);
+      finalize();
+      return;
+    }
+    Animated.timing(overlayScale, { toValue: 1, duration: SETTLE_MS, easing: Easing.out(Easing.cubic), useNativeDriver: true }).start();
+    Animated.timing(overlayY, { toValue: finalTop, duration: SETTLE_MS, easing: Easing.out(Easing.cubic), useNativeDriver: true }).start();
+    setTimeout(finalize, SETTLE_MS + 16);
+  }, [overlayY, overlayScale, stopAuto]);
+
+  const dragEntry = useMemo(
+    () => (drag ? localUpcoming.find((e) => e.track.id === drag.id) : undefined),
+    [drag, localUpcoming]
+  );
+
+  const canDrag = Boolean(onMove) && localUpcoming.length > 1;
   const keyExtractor = useCallback((it: QueueRowItem) => it.key, []);
   const renderItem = useCallback(
     ({ item }: { item: QueueRowItem }) => {
@@ -353,20 +606,26 @@ export const UpcomingQueueView: React.FC<Props> = React.memo(({
         <QueueHandleRow
           track={item.track}
           queueIndex={item.queueIndex}
-          totalLen={queue.length}
-          minMoveIndex={minMoveIndex}
+          upIdx={item.upIdx}
           isUpNext={item.isUpNext}
           compact={compact}
+          canDrag={canDrag}
+          hidden={drag?.id === item.track.id}
+          hasActiveDrag={drag !== null}
           onSelectTrack={onSelectTrack}
           onEnqueueNext={onEnqueueNext}
-          onMove={onMove}
+          onDragStart={onDragStart}
+          onDragMove={onDragMove}
+          onDragEnd={onDragEnd}
           onGestureActiveChange={onGestureActiveChange}
-          onDragActiveChange={setIsDragging}
         />
       );
     },
-    [compact, queue.length, minMoveIndex, onSelectTrack, onEnqueueNext, onMove, onGestureActiveChange]
+    [compact, canDrag, drag, onSelectTrack, onEnqueueNext, onDragStart, onDragMove, onDragEnd, onGestureActiveChange]
   );
+
+  const artSize = compact ? 38 : 44;
+  const overlayRowH = compact ? 50 : 60;
 
   return (
     <View style={styles.container}>
@@ -411,36 +670,83 @@ export const UpcomingQueueView: React.FC<Props> = React.memo(({
         </View>
       )}
 
-      <FlatList
-        data={items}
-        keyExtractor={keyExtractor}
-        scrollEnabled={!isDragging}
-        showsVerticalScrollIndicator={false}
-        windowSize={7}
-        initialNumToRender={12}
-        maxToRenderPerBatch={10}
-        contentContainerStyle={{
-          paddingHorizontal: compact ? 8 : 16,
-          paddingBottom: compact ? 12 : bottomPad,
-          paddingTop: compact ? 2 : 4,
-        }}
-        ListEmptyComponent={
-          <View style={[styles.empty, compact && styles.emptyCompact]}>
-            <Ionicons name="list-outline" size={compact ? 26 : 36} color={colors.text3} />
-            <Text style={styles.emptyText}>
-              {repeat === 'one' ? 'Включён повтор текущего трека' : 'Дальше треков нет'}
-            </Text>
-            <Text style={styles.emptySub}>Потяните ручку справа влево у любого трека, чтобы поставить его следующим</Text>
-          </View>
-        }
-        renderItem={renderItem}
-      />
+      <View style={styles.listWrap}>
+        <FlatList
+          ref={listRef}
+          data={items}
+          keyExtractor={keyExtractor}
+          extraData={drag}
+          scrollEnabled={!drag}
+          showsVerticalScrollIndicator={false}
+          windowSize={7}
+          initialNumToRender={12}
+          maxToRenderPerBatch={10}
+          onScroll={(e) => {
+            scrollY.current = e.nativeEvent.contentOffset.y;
+            if (dragInfo.current.active) updateHover();
+          }}
+          scrollEventThrottle={16}
+          onLayout={(e) => {
+            dragInfo.current.listH = e.nativeEvent.layout.height;
+          }}
+          contentContainerStyle={{
+            paddingHorizontal: compact ? 8 : 16,
+            paddingBottom: padBottom,
+            paddingTop: listTop,
+          }}
+          ListEmptyComponent={
+            <View style={[styles.empty, compact && styles.emptyCompact]}>
+              <Ionicons name="list-outline" size={compact ? 26 : 36} color={colors.text3} />
+              <Text style={styles.emptyText}>
+                {repeat === 'one' ? 'Включён повтор текущего трека' : 'Дальше треков нет'}
+              </Text>
+              <Text style={styles.emptySub}>Потяните ручку справа влево у любого трека, чтобы поставить его следующим</Text>
+            </View>
+          }
+          renderItem={renderItem}
+        />
+
+        {drag && dragEntry && (
+          <Animated.View
+            pointerEvents="none"
+            style={[
+              styles.overlayRow,
+              {
+                left: compact ? 8 : 16,
+                right: compact ? 8 : 16,
+                height: overlayRowH,
+                borderRadius: overlayRowH / 2,
+                transform: [{ translateY: overlayY }, { scale: overlayScale }],
+              },
+            ]}
+          >
+            <Glass radius={overlayRowH / 2} intensity={58} style={styles.overlayGlass}>
+              <View style={styles.rowMain}>
+                <CoverArt uri={dragEntry.track.artworkUri} size={artSize} radius={artSize / 2} />
+                <View style={styles.rowText}>
+                  <Text style={[styles.rowTitle, compact && styles.rowTitleCompact]} numberOfLines={1}>
+                    {dragEntry.track.title}
+                  </Text>
+                  <Text style={[styles.rowArtist, compact && styles.rowArtistCompact]} numberOfLines={1}>
+                    {dragEntry.track.artist}
+                    {!compact && dragEntry.track.album && dragEntry.track.album !== 'Сингл' ? ` · ${dragEntry.track.album}` : ''}
+                  </Text>
+                </View>
+              </View>
+              <View style={[styles.handle, compact && styles.handleCompact]}>
+                <Ionicons name="reorder-three" size={compact ? 22 : 26} color={colors.text} />
+              </View>
+            </Glass>
+          </Animated.View>
+        )}
+      </View>
     </View>
   );
 });
 
 const styles = StyleSheet.create({
   container: { flex: 1 },
+  listWrap: { flex: 1, position: 'relative' },
   filterBannerWrap: { paddingHorizontal: 16, paddingBottom: 8 },
   filterBannerCompact: { paddingHorizontal: 10, paddingBottom: 6 },
   filterBanner: { alignSelf: 'flex-start' },
@@ -467,18 +773,34 @@ const styles = StyleSheet.create({
     marginRight: 2,
   },
   sectionHeader: {
+    height: HEADER_H_FULL,
     flexDirection: 'row',
     alignItems: 'center',
     justifyContent: 'space-between',
-    marginTop: 10,
-    marginBottom: 4,
     paddingHorizontal: 4,
   },
-  sectionHeaderCompact: { marginTop: 6, marginBottom: 2 },
+  sectionHeaderCompact: { height: HEADER_H_COMPACT },
   sectionLabel: { ...type.caption, fontSize: 12, fontWeight: '700', color: colors.text3, textTransform: 'uppercase', letterSpacing: 0.6 },
   sectionCount: { ...type.mono, fontSize: 11, color: colors.text3 },
   rowWrap: { position: 'relative', overflow: 'hidden', borderRadius: 999, marginBottom: 2, height: 60, justifyContent: 'center' },
   rowWrapCompact: { height: 50, marginBottom: 1 },
+  rowHidden: { opacity: 0 },
+  overlayRow: {
+    position: 'absolute',
+    top: 0,
+    shadowColor: '#000',
+    shadowOffset: { width: 0, height: 10 },
+    shadowOpacity: 0.48,
+    shadowRadius: 18,
+    elevation: 16,
+    zIndex: 50,
+  },
+  overlayGlass: {
+    flex: 1,
+    flexDirection: 'row',
+    alignItems: 'center',
+    paddingLeft: 6,
+  },
   swipeHintPill: {
     position: 'absolute',
     right: 12,
