@@ -210,6 +210,10 @@ public class WoufyFXModule: Module {
       self.getPlayer(id)?.setDjEq(low: low, mid: mid, high: high)
     }
 
+    Function("setMashupStem") { (id: String, vocalIsolate: Double, beatIsolate: Double) -> Void in
+      self.getPlayer(id)?.setMashupStem(vocalIsolate: vocalIsolate, beatIsolate: beatIsolate)
+    }
+
     Function("setSampling") { (id: String, on: Bool) -> Void in
       self.getPlayer(id)?.setSampling(on)
     }
@@ -268,6 +272,11 @@ public class WoufyFXModule: Module {
       let s = AVAudioSession.sharedInstance()
       try? s.setCategory(.playback, mode: .default, options: [])
       try? s.setActive(true)
+    }.runOnQueue(DispatchQueue.main)
+
+    AsyncFunction("deactivateSession") { () -> Void in
+      let s = AVAudioSession.sharedInstance()
+      try? s.setActive(false, options: .notifyOthersOnDeactivation)
     }.runOnQueue(DispatchQueue.main)
 
     Function("setNowPlaying") { (title: String, artist: String, album: String, artworkPath: String?, duration: Double) -> Void in
@@ -589,6 +598,20 @@ public class WoufyFXModule: Module {
     center.playbackState = safeRate > 0 ? .playing : .paused
   }
 
+  private func pauseAllPlayersImmediately() {
+    playersLock.lock()
+    let all = Array(players.values)
+    playersLock.unlock()
+    for p in all {
+      p.pause()
+    }
+  }
+
+  private func deactivateAudioSessionForPause() {
+    let s = AVAudioSession.sharedInstance()
+    try? s.setActive(false, options: .notifyOthersOnDeactivation)
+  }
+
   private func installRemote() {
     enforceLockScreenCommands()
     if !remoteTokens.isEmpty { return }
@@ -611,7 +634,9 @@ public class WoufyFXModule: Module {
     let pauseToken = c.pauseCommand.addTarget { [weak self] _ in
       guard let self = self else { return .commandFailed }
       let pos = self.estimatedNowPlayingPosition()
+      self.pauseAllPlayersImmediately()
       self.applyNowPlayingPlaybackState(position: pos, rate: 0.0)
+      self.deactivateAudioSessionForPause()
       self.sendEvent("onRemote", ["command": "pause"])
       return .success
     }
@@ -622,9 +647,16 @@ public class WoufyFXModule: Module {
     let toggleToken = c.togglePlayPauseCommand.addTarget { [weak self] _ in
       guard let self = self else { return .commandFailed }
       let pos = self.estimatedNowPlayingPosition()
-      let nextRate = self.nowPlayingRate > 0 ? 0.0 : (self.nowPlayingLastNonZeroRate > 0 ? self.nowPlayingLastNonZeroRate : 1.0)
-      self.applyNowPlayingPlaybackState(position: pos, rate: nextRate)
-      self.sendEvent("onRemote", ["command": "toggle"])
+      if self.nowPlayingRate > 0 {
+        self.pauseAllPlayersImmediately()
+        self.applyNowPlayingPlaybackState(position: pos, rate: 0.0)
+        self.deactivateAudioSessionForPause()
+        self.sendEvent("onRemote", ["command": "pause"])
+      } else {
+        let rate = self.nowPlayingLastNonZeroRate > 0 ? self.nowPlayingLastNonZeroRate : 1.0
+        self.applyNowPlayingPlaybackState(position: pos, rate: rate)
+        self.sendEvent("onRemote", ["command": "play"])
+      }
       return .success
     }
     remoteTokens.append((c.togglePlayPauseCommand, toggleToken))
@@ -666,6 +698,7 @@ public class WoufyFXModule: Module {
         let type = AVAudioSession.InterruptionType(rawValue: raw)
       else { return }
       if type == .began {
+        self.pauseAllPlayersImmediately()
         self.applyNowPlayingPlaybackState(position: self.estimatedNowPlayingPosition(), rate: 0.0)
         self.sendEvent("onRemote", ["command": "interruption_pause"])
       } else if type == .ended {
@@ -689,7 +722,9 @@ public class WoufyFXModule: Module {
         let reason = AVAudioSession.RouteChangeReason(rawValue: raw),
         reason == .oldDeviceUnavailable
       else { return }
+      self.pauseAllPlayersImmediately()
       self.applyNowPlayingPlaybackState(position: self.estimatedNowPlayingPosition(), rate: 0.0)
+      self.deactivateAudioSessionForPause()
       self.sendEvent("onRemote", ["command": "pause"])
     }
   }

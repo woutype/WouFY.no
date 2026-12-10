@@ -16,6 +16,14 @@
       "tintColor": "1ED760",
       "versions": [
         {
+          "version": "1.3.9",
+          "date": "2026-12-10",
+          "downloadURL": "https://github.com/woutype/WouFY.no/releases/download/v1.3.9/woufy.ipa",
+          "apkDownloadURL": "https://github.com/woutype/WouFY.no/releases/download/v1.3.9/woufy.apk",
+          "localizedDescription": "Мгновенная системная пауза iOS без 4-секундного возврата кнопки и без конфликтов с голосовыми Telegram, настоящий Mid/Side изолятор голоса и бита для чистой мэшап-склейки без каши из двух вокалов, проверка TBPM-тегов по реальному аудио, ритмичный Music Haptics строго под бочку/снейр/суб-бас и стабильная подкачка портретов артистов (Apple Music, TheAudioDB, Wikipedia, Deezer)",
+          "size": 12590000
+        },
+        {
           "version": "1.3.8",
           "date": "2026-12-10",
           "downloadURL": "https://github.com/woutype/WouFY.no/releases/download/v1.3.8/woufy.ipa",

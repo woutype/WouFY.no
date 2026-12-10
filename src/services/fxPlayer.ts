@@ -131,6 +131,7 @@ export class FxPlayer implements PlayerLike {
     this.wantPlay = true;
     this.finished = false;
     this.enqueue(async () => {
+      await WoufyFX?.activateSession().catch(() => {});
       await WoufyFX?.play(this.id);
       this.syncNowPlaying();
     }).catch(() => {});
@@ -182,6 +183,15 @@ export class FxPlayer implements PlayerLike {
   setDjEq(lowDb: number, midDb: number, highDb: number) {
     try {
       WoufyFX?.setDjEq?.(this.id, lowDb, midDb, highDb);
+    } catch {
+      /* старая сборка модуля без этой функции */
+    }
+  }
+
+  /** Частотно-селективный Mid/Side изолятор голоса/бита для мэшап-склейки */
+  setMashupStem(vocalIsolate: number, beatIsolate: number) {
+    try {
+      WoufyFX?.setMashupStem?.(this.id, vocalIsolate, beatIsolate);
     } catch {
       /* старая сборка модуля без этой функции */
     }

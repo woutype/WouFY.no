@@ -20,6 +20,7 @@ export interface WoufyFXNative {
   setSpatial(id: string, on: boolean): void;
   setTempoProcessing(id: string, on: boolean): void;
   setDjEq?(id: string, lowDb: number, midDb: number, highDb: number): void;
+  setMashupStem?(id: string, vocalIsolate: number, beatIsolate: number): void;
   setSampling(id: string, on: boolean): void;
   analyzeWindow(uri: string, start: number, len: number): Promise<{ energies: number[]; lows: number[]; sr: number; c: number; duration: number }>;
   recognizeSpeech(uri: string, locale: string): Promise<{ text: string; start: number; dur: number }[]>;
@@ -30,6 +31,7 @@ export interface WoufyFXNative {
   hapticThump(intensity: number): void;
   hapticChannel(channel: number, level: number, sharpness: number): void;
   activateSession(): Promise<void>;
+  deactivateSession?(): Promise<void>;
   setNowPlaying(title: string, artist: string, album: string, artworkPath: string | null, duration: number): void;
   updateNowPlaying(position: number, rate: number): void;
   clearNowPlaying(): void;

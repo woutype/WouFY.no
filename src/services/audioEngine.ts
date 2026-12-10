@@ -66,10 +66,12 @@ interface Transition {
   lastSeekAt: number;
   seeking: boolean;
   seekLatencySec: number;
-  /** режим мэшап-склейки (3-полосный EQ-swap 20/60/20) */
+  /** режим мэшап-склейки (Mid/Side изолятор + 3-полосный EQ) */
   mashup: boolean;
   lastEqA: EqTriplet;
   lastEqB: EqTriplet;
+  lastVocalA: number;
+  lastBeatB: number;
 }
 
 /** Подготовка трека B: загружен и стоит на своём бите, ждёт момента старта */
@@ -247,7 +249,7 @@ export class AudioEngine {
   private makePlayers(mode: 'native' | 'fx'): AudioPlayer[] {
     if (mode === 'fx') return [createFxPlayer(), createFxPlayer()];
     return [0, 1].map(
-      () => createAudioPlayer(null, { updateInterval: 250, keepAudioSessionActive: true }) as unknown as AudioPlayer
+      () => createAudioPlayer(null, { updateInterval: 250, keepAudioSessionActive: false }) as unknown as AudioPlayer
     );
   }
 
@@ -437,11 +439,13 @@ export class AudioEngine {
     }
   }
 
-  /** Повторно активирует аудио-сессию (при возврате в приложение) */
+  /** Повторно активирует аудио-сессию (при возврате в приложение, только если музыка реально играет) */
   resyncSession() {
-    configureAudioSession(true).then(() => {
-      this.audioSessionConfigured = true;
-    });
+    if (this.playIntent) {
+      configureAudioSession(true).then(() => {
+        this.audioSessionConfigured = true;
+      });
+    }
     const t = this.currentTrack;
     if (t) this.updateLockScreen(this.uiPlayer(), t);
   }
@@ -658,6 +662,7 @@ export class AudioEngine {
       this.load(this.A, uri);
       this.A.volume = this.master();
       this.A.setDjEq?.(0, 0, 0);
+      this.A.setMashupStem?.(0, 0);
     });
     this.applyFx(this.A);
     this.updateLockScreen(this.A, t);
@@ -982,8 +987,10 @@ export class AudioEngine {
     safe(() => {
       this.B.pause();
       this.B.setDjEq?.(0, 0, 0);
+      this.B.setMashupStem?.(0, 0);
       this.load(a, uri);
       a.setDjEq?.(0, 0, 0);
+      a.setMashupStem?.(0, 0);
       if (typeof seekTo === 'number' && seekTo > 0) {
         a.seekTo(seekTo);
       }
@@ -1036,6 +1043,9 @@ export class AudioEngine {
       this.set({ isPlaying: false });
       if (this.pendingNative && !this.trans) this.applyPendingMode(true);
       this.syncLockScreenPlayback();
+      // Освобождаем системную аудио-сессию, чтобы iOS и другие приложения (запись голосовых в Telegram)
+      // сразу видели, что музыка остановлена (виджет экрана блокировки при этом сохраняется в .paused)
+      safe(() => WoufyFX?.deactivateSession?.().catch(() => {}));
     } else {
       this.playIntent = true;
       const token = ++this.playToken;
@@ -1064,14 +1074,11 @@ export class AudioEngine {
           }
         });
       };
-      if (this.audioSessionConfigured) {
+      // После deactivateSession на паузе всегда реактивируем аудио-сессию перед стартом
+      configureAudioSession(true).then(() => {
+        this.audioSessionConfigured = true;
         doPlay();
-      } else {
-        configureAudioSession(true).then(() => {
-          this.audioSessionConfigured = true;
-          doPlay();
-        });
-      }
+      });
       if (this.currentTrack) {
         statsService.onTrackStart(this.currentTrack, this.state.duration, this.getPosition());
       }
@@ -1439,11 +1446,13 @@ export class AudioEngine {
     const master = this.master();
     const initialRateB = plan.tempo ? clamp(plan.bpmA / plan.targetBpm, 0.5, 2) : 1;
     const initEqA: EqTriplet = [0, 0, 0];
-    const initEqB: EqTriplet = isMashup ? [0, -15, -3] : [0, 0, 0];
+    const initEqB: EqTriplet = isMashup ? [0, -6, 0] : [0, 0, 0];
     this.setRate(idle, initialRateB);
     safe(() => {
       a.setDjEq?.(initEqA[0], initEqA[1], initEqA[2]);
+      a.setMashupStem?.(0, 0);
       idle.setDjEq?.(initEqB[0], initEqB[1], initEqB[2]);
+      idle.setMashupStem?.(0, isMashup ? 1 : 0);
       idle.muted = false;
       idle.volume = 0;
       a.volume = master;
@@ -1476,6 +1485,8 @@ export class AudioEngine {
       mashup: isMashup,
       lastEqA: initEqA,
       lastEqB: initEqB,
+      lastVocalA: 0,
+      lastBeatB: isMashup ? 1 : 0,
     };
     this.setTickRate(TICK_MS);
     this.set({ mixing: true });
@@ -1509,6 +1520,14 @@ export class AudioEngine {
         safe(() => t.to.setDjEq?.(m.eqB[0], m.eqB[1], m.eqB[2]));
         t.lastEqB = m.eqB;
       }
+      if (Math.abs(m.vocalA - t.lastVocalA) >= 0.015 || p >= 1) {
+        safe(() => t.from.setMashupStem?.(m.vocalA, 0));
+        t.lastVocalA = m.vocalA;
+      }
+      if (Math.abs(m.beatB - t.lastBeatB) >= 0.015 || p >= 1) {
+        safe(() => t.to.setMashupStem?.(0, m.beatB));
+        t.lastBeatB = m.beatB;
+      }
     } else {
       const v = volumesAt(p, this.dj.fadeVolumeEnabled);
       volA = v.volA;
@@ -1531,8 +1550,8 @@ export class AudioEngine {
       else this.driveSteppedTempo(t, p, pos, now);
     }
 
-    // В мэшапе UI переключается на новый трек на 80% (когда вступает голос B), в обычной склейке — на 50%
-    const uiSwitchPoint = t.mashup ? 0.8 : 0.5;
+    // В мэшапе UI переключается на новый трек на 88% (когда «бам»-вступает голос B), в обычной склейке — на 50%
+    const uiSwitchPoint = t.mashup ? 0.88 : 0.5;
     if (p >= uiSwitchPoint && !t.uiSwitched) this.switchUiToIncoming();
     // A дошёл до конца файла — склейка завершена
     if (p >= 1 || pos >= dur - 0.06) this.commitTransition();
@@ -1669,7 +1688,9 @@ export class AudioEngine {
       t.from.pause();
       t.from.volume = 0;
       t.from.setDjEq?.(0, 0, 0);
+      t.from.setMashupStem?.(0, 0);
       t.to.setDjEq?.(0, 0, 0);
+      t.to.setMashupStem?.(0, 0);
     });
     this.setRate(t.to, 1.0); // в запасном режиме B к этому моменту уже на 1.0 — кэш скорости пропустит повторную установку
     // бывший A остановлен: его скорость сбрасывается при следующей загрузке файла (у AVPlayer смена скорости на паузе может запустить воспроизведение)
@@ -1698,7 +1719,9 @@ export class AudioEngine {
       t.to.pause();
       t.to.volume = 0;
       t.to.setDjEq?.(0, 0, 0);
+      t.to.setMashupStem?.(0, 0);
       t.from.setDjEq?.(0, 0, 0);
+      t.from.setMashupStem?.(0, 0);
       t.from.volume = this.master();
     });
     if (this.mode === 'fx') this.setRate(t.to, 1.0);

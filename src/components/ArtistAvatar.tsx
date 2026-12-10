@@ -15,6 +15,8 @@ export const ArtistAvatar: React.FC<Props> = React.memo(({ artist, tracks, size 
   const [uri, setUri] = useState<string | null>(() => getCachedArtistAvatar(artist));
   const fadeAnim = useRef(new Animated.Value(uri ? 1 : 0)).current;
   const loadedRef = useRef(Boolean(uri));
+  const tracksRef = useRef(tracks);
+  tracksRef.current = tracks;
 
   useEffect(() => {
     let active = true;
@@ -30,7 +32,7 @@ export const ArtistAvatar: React.FC<Props> = React.memo(({ artist, tracks, size 
     setUri(null);
     fadeAnim.setValue(0);
 
-    getArtistAvatar(artist, tracks).then((res) => {
+    getArtistAvatar(artist, tracksRef.current).then((res) => {
       if (active && res) {
         setUri(res);
       }
@@ -39,7 +41,7 @@ export const ArtistAvatar: React.FC<Props> = React.memo(({ artist, tracks, size 
     return () => {
       active = false;
     };
-  }, [artist, tracks, fadeAnim]);
+  }, [artist, fadeAnim]);
 
   const handleImageLoad = () => {
     if (loadedRef.current) {

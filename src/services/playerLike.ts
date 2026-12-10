@@ -41,5 +41,6 @@ export interface PlayerLike {
   setPitchCents?(cents: number): void;
   setTempoProcessing?(on: boolean): void;
   setDjEq?(lowDb: number, midDb: number, highDb: number): void;
+  setMashupStem?(vocalIsolate: number, beatIsolate: number): void;
   readonly isFx?: boolean;
 }

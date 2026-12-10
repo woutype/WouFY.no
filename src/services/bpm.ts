@@ -27,7 +27,7 @@ const NATIVE = (() => {
   }
 })();
 /** версия алгоритма: результаты старых версий пересчитываются */
-const ALGO = 3;
+const ALGO = 4;
 
 type Listener = () => void;
 
@@ -229,8 +229,10 @@ class BpmService {
 
       const guard = setTimeout(() => finish(null), 90000);
       const prevRec = getState().bpm?.[track.id];
-      // «известным» считается только ручной BPM или тег; прежний авто-результат не должен закреплять старую ошибку
-      const knownBpm = prevRec?.source === 'manual' ? prevRec.value : this.tags.get(track.id);
+      // Приоритет только у ручного BPM; TBPM-теги в скачанных MP3 часто бывают неточными/половинными,
+      // поэтому их проверяем против реального аудио, а не принимаем на веру
+      const manualBpm = prevRec?.source === 'manual' ? prevRec.value : undefined;
+      const tagBpm = this.tags.get(track.id);
 
       /** Проигрывает [start, start+len] беззвучно и собирает огибающие энергии + привязку ко времени трека */
       const sampleWindow = async (p: AudioPlayer, start: number, len: number): Promise<Window | null> => {
@@ -348,11 +350,24 @@ class BpmService {
           });
 
           // ── 2. Первичная оценка темпа по всем окнам сразу ──
-          let center = knownBpm;
+          let center = manualBpm;
           if (!center) {
             const est = estimateBpmMulti(onsetWindows);
-            if (!est || est.confidence <= 1.12) return finish(null);
-            center = est.bpm;
+            if (!est || est.confidence <= 1.12) {
+              if (!tagBpm) return finish(null);
+              center = tagBpm;
+            } else {
+              center = est.bpm;
+              // Если TBPM-тег совпадает с реальным аудио в пределах 1.5% (или ровно ×2/×½) — уточняем им октаву
+              if (tagBpm) {
+                for (const k of [1, 2, 0.5]) {
+                  if (Math.abs(tagBpm - est.bpm * k) / Math.max(1, est.bpm * k) < 0.015) {
+                    center = tagBpm;
+                    break;
+                  }
+                }
+              }
+            }
           }
 
           // Выбираем самое ударное окно для грубой подгонки BPM (±1.8%, шаг 0.02)
@@ -438,7 +453,7 @@ class BpmService {
           const finalBpm = round3(bpm);
           const { phase } = fitGlobalPhase(onsetWindows, finalBpm);
           finish({
-            bpm: Math.round((knownBpm ?? finalBpm) * 100) / 100,
+            bpm: Math.round((manualBpm ?? finalBpm) * 100) / 100,
             grid: { bpm: finalBpm, phase: round3(phase) },
           });
         } catch (e) {

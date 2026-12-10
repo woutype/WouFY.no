@@ -25,6 +25,9 @@ final class FXPlayer {
   private let node = AVAudioPlayerNode()
   private let timePitch = AVAudioUnitTimePitch()
   private let djEQ = AVAudioUnitEQ(numberOfBands: 3)
+  private var mashupUnit: AVAudioUnit?
+  private var pendingVocalIsolate: Float = 0
+  private var pendingBeatIsolate: Float = 0
   private let panMix = AVAudioMixerNode()
   private let dryMix = AVAudioMixerNode()
   private let wetEQ = AVAudioUnitEQ(numberOfBands: 2)
@@ -147,6 +150,23 @@ final class FXPlayer {
     timePitch.rate = 1
     timePitch.pitch = 0
     graphReady = true
+
+    // Регистрируем и подключаем Mid/Side изолятор голоса/бита (создаётся за ~2 мс, готов до любого мэшапа)
+    MashupStemAU.ensureRegistered()
+    AVAudioUnit.instantiate(with: MashupStemAU.componentDescription, options: []) { [weak self] unit, err in
+      guard let self = self, let unit = unit, err == nil else { return }
+      DispatchQueue.main.async {
+        self.mashupUnit = unit
+        self.engine.attach(unit)
+        if let au = unit.auAudioUnit as? MashupStemAU {
+          au.setMashupMode(vocalIsolate: self.pendingVocalIsolate, beatIsolate: self.pendingBeatIsolate)
+        }
+        // Если файл уже загружен, но плеер на паузе — пересоединяем граф сразу
+        if let f = self.file, !self.wantsPlay {
+          self.connectSource(format: f.processingFormat)
+        }
+      }
+    }
   }
 
   /// Соединяет источник с цепочкой под формат конкретного файла (разные треки — разная частота дискретизации)
@@ -154,9 +174,17 @@ final class FXPlayer {
     engine.disconnectNodeOutput(node)
     engine.disconnectNodeOutput(timePitch)
     engine.disconnectNodeOutput(djEQ)
+    if let mu = mashupUnit {
+      engine.disconnectNodeOutput(mu)
+    }
     engine.connect(node, to: timePitch, format: format)
     engine.connect(timePitch, to: djEQ, format: format)
-    engine.connect(djEQ, to: panMix, format: format)
+    if let mu = mashupUnit, format.channelCount == 2 {
+      engine.connect(djEQ, to: mu, format: format)
+      engine.connect(mu, to: panMix, format: format)
+    } else {
+      engine.connect(djEQ, to: panMix, format: format)
+    }
   }
 
   private func startEngineIfNeeded() {
@@ -312,13 +340,20 @@ final class FXPlayer {
   }
 
   func pause() {
+    cancelIdlePause()
     anchorPos = currentTime()
     anchorWall = CACurrentMediaTime()
     wantsPlay = false
     needsReschedule = true
     node.pause()
     stopSpatialTimer()
-    scheduleIdlePause(after: 4)
+    // Останавливаем AVAudioEngine СРАЗУ (а не через 4 с):
+    // пока engine.isRunning == true, iOS считает, что аудио продолжает играть,
+    // сбрасывает кнопку Play обратно на Pause на экране блокировки и мешает записи голосовых (Telegram и др.)
+    if engine.isRunning {
+      engine.pause()
+      engineIdlePaused = true
+    }
   }
 
   func seek(to seconds: Double) {
@@ -432,6 +467,19 @@ final class FXPlayer {
         self.djEQ.bands[0].gain = 0
         self.djEQ.bands[1].gain = 0
         self.djEQ.bands[2].gain = 0
+      }
+    }
+  }
+
+  /// Частотно-селективный Mid/Side изолятор голоса/бита (vocalIsolate 0…1, beatIsolate 0…1)
+  func setMashupStem(vocalIsolate: Double, beatIsolate: Double) {
+    onMain {
+      let v = Float(max(0.0, min(1.0, vocalIsolate)))
+      let b = Float(max(0.0, min(1.0, beatIsolate)))
+      self.pendingVocalIsolate = v
+      self.pendingBeatIsolate = b
+      if let au = self.mashupUnit?.auAudioUnit as? MashupStemAU {
+        au.setMashupMode(vocalIsolate: v, beatIsolate: b)
       }
     }
   }
