@@ -6,6 +6,7 @@ export interface WoufyFXNative {
   create(id: string): void;
   destroy(id: string): void;
   load(id: string, uri: string): Promise<number>;
+  loadAndPlay?(id: string, uri: string, seekTo: number): Promise<number>;
   play(id: string): Promise<void>;
   pause(id: string): Promise<void>;
   seek(id: string, seconds: number): Promise<void>;

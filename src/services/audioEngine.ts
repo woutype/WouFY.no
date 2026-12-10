@@ -1061,6 +1061,26 @@ export class AudioEngine {
     this.applyPendingMode(false);
     const a = this.A;
     const uri = resolveTrackUri(t.uri || t.id);
+
+    // Быстрый путь для нативного FxPlayer: один атомарный вызов loadAndPlay (без остановки AVAudioEngine и без двойной сессии)
+    if (a.isFx && typeof a.loadAndPlay === 'function') {
+      this.rateCache.delete(a);
+      this.applyFx(a);
+      this.setRate(a, 1);
+      safe(() => {
+        this.B.pause();
+        this.B.setDjEq?.(0, 0, 0);
+        this.B.setMashupStem?.(0, 0);
+        a.setDjEq?.(0, 0, 0);
+        a.setMashupStem?.(0, 0);
+        a.volume = Math.max(0.05, this.master());
+        a.muted = false;
+        a.loadAndPlay!(uri, typeof seekTo === 'number' && seekTo > 0 ? seekTo : 0);
+      });
+      statsService.onTrackStart(t, this.state.duration, seekTo ?? 0);
+      return;
+    }
+
     safe(() => {
       this.B.pause();
       this.B.setDjEq?.(0, 0, 0);

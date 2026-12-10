@@ -108,6 +108,7 @@ public class WoufyFXModule: Module {
   private var nowPlayingPosition: Double = 0.0
   private var nowPlayingPositionUpdatedAt: CFTimeInterval = 0
   private var nowPlayingDuration: Double = 0.0
+  private var sessionActive: Bool = false
 
   private func getPlayer(_ id: String) -> FXPlayer? {
     playersLock.lock()
@@ -148,13 +149,47 @@ public class WoufyFXModule: Module {
       p?.destroy()
     }
 
-    AsyncFunction("load") { (id: String, uri: String) throws -> Double in
-      guard let p = self.getPlayer(id) else { return 0 }
+    AsyncFunction("load") { (id: String, uri: String, promise: Promise) -> Void in
+      guard let p = self.getPlayer(id) else {
+        promise.resolve(0.0)
+        return
+      }
       let url = parseLocalFileURL(uri)
-      return try p.load(url: url)
-    }.runOnQueue(DispatchQueue.main)
+      DispatchQueue.global(qos: .userInteractive).async {
+        do {
+          let f = try FXPlayer.openAudioFile(url: url)
+          DispatchQueue.main.async {
+            let d = p.applyLoadedFile(f, autoPlay: false, seekTo: 0)
+            promise.resolve(d)
+          }
+        } catch {
+          promise.reject("E_LOAD", error.localizedDescription)
+        }
+      }
+    }
+
+    AsyncFunction("loadAndPlay") { (id: String, uri: String, seekTo: Double, promise: Promise) -> Void in
+      guard let p = self.getPlayer(id) else {
+        promise.resolve(0.0)
+        return
+      }
+      let url = parseLocalFileURL(uri)
+      DispatchQueue.global(qos: .userInteractive).async {
+        do {
+          let f = try FXPlayer.openAudioFile(url: url)
+          DispatchQueue.main.async {
+            self.ensureSessionActiveOnMain()
+            let d = p.applyLoadedFile(f, autoPlay: true, seekTo: seekTo)
+            promise.resolve(d)
+          }
+        } catch {
+          promise.reject("E_LOAD", error.localizedDescription)
+        }
+      }
+    }
 
     AsyncFunction("play") { (id: String) -> Void in
+      self.ensureSessionActiveOnMain()
       self.getPlayer(id)?.play()
     }.runOnQueue(DispatchQueue.main)
 
@@ -269,16 +304,11 @@ public class WoufyFXModule: Module {
     // ── Сессия, «Now Playing» и кнопки экрана блокировки ──
 
     AsyncFunction("activateSession") { () -> Void in
-      let s = AVAudioSession.sharedInstance()
-      // .longFormAudio помечает WouFY.no как полноценный музыкальный плеер (как Spotify/Apple Music),
-      // чтобы короткий тап по Dynamic Island открывал приложение
-      try? s.setCategory(.playback, mode: .default, policy: .longFormAudio, options: [])
-      try? s.setActive(true)
+      self.ensureSessionActiveOnMain()
     }.runOnQueue(DispatchQueue.main)
 
     AsyncFunction("deactivateSession") { () -> Void in
-      let s = AVAudioSession.sharedInstance()
-      try? s.setActive(false, options: .notifyOthersOnDeactivation)
+      self.deactivateAudioSessionForPause()
     }.runOnQueue(DispatchQueue.main)
 
     Function("setNowPlaying") { (title: String, artist: String, album: String, artworkPath: String?, duration: Double) -> Void in
@@ -609,7 +639,16 @@ public class WoufyFXModule: Module {
     }
   }
 
+  private func ensureSessionActiveOnMain() {
+    if sessionActive { return }
+    let s = AVAudioSession.sharedInstance()
+    try? s.setCategory(.playback, mode: .default, policy: .longFormAudio, options: [])
+    try? s.setActive(true)
+    sessionActive = true
+  }
+
   private func deactivateAudioSessionForPause() {
+    sessionActive = false
     let s = AVAudioSession.sharedInstance()
     try? s.setActive(false, options: .notifyOthersOnDeactivation)
   }
@@ -700,6 +739,7 @@ public class WoufyFXModule: Module {
         let type = AVAudioSession.InterruptionType(rawValue: raw)
       else { return }
       if type == .began {
+        self.sessionActive = false
         self.pauseAllPlayersImmediately()
         self.applyNowPlayingPlaybackState(position: self.estimatedNowPlayingPosition(), rate: 0.0)
         self.sendEvent("onRemote", ["command": "interruption_pause"])

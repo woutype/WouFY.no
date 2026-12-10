@@ -127,11 +127,46 @@ export class FxPlayer implements PlayerLike {
     });
   }
 
+  /** Атомарная загрузка + старт за один нативный вызов (без двойной активации сессии и лишних перескоков через мост) */
+  loadAndPlay(uri: string, seekTo = 0) {
+    this._loaded = false;
+    this._duration = 0;
+    this.finished = false;
+    this.wantPlay = true;
+    this.lastError = undefined;
+    const fx = WoufyFX;
+    if (!uri || !fx) return;
+    if (typeof fx.loadAndPlay !== 'function') {
+      this.replace({ uri });
+      if (seekTo > 0) this.seekTo(seekTo);
+      this.play();
+      return;
+    }
+    this.enqueue(async () => {
+      const d = await fx.loadAndPlay!(this.id, uri, Math.max(0, seekTo));
+      if (!d || d <= 0) throw new Error('файл не открылся в нативном движке: ' + uri.slice(-40));
+      fxDiag.loads++;
+      fxDiag.lastError = undefined;
+      this.lastError = undefined;
+      this._duration = d;
+      this._loaded = true;
+      fx.setVolume(this.id, this.muted ? 0 : this._volume);
+      if (this.lockOwner && this.meta) {
+        fx.setNowPlaying(this.meta.title, this.meta.artist, this.meta.album, this.meta.art, d);
+        this.syncNowPlaying();
+      }
+      this.emitStatus();
+    }).catch((e) => {
+      this.lastError = e;
+      fxDiag.lastError = String(e);
+      this.emitStatus();
+    });
+  }
+
   play() {
     this.wantPlay = true;
     this.finished = false;
     this.enqueue(async () => {
-      await WoufyFX?.activateSession().catch(() => {});
       await WoufyFX?.play(this.id);
       this.syncNowPlaying();
     }).catch(() => {});

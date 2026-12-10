@@ -81,6 +81,8 @@ class SampleBus {
   /** Вызывать при смене трека / начале воспроизведения: переустанавливает семплирование на новом элементе плеера */
   refresh() {
     if (this.refreshTimer) clearTimeout(this.refreshTimer);
+    // У нативного FxPlayer tap висит на mainMixerNode и не слетает при смене трека — лишний сброс только нагружает движок
+    if (this.player?.isFx) return;
     const run = () => {
       if (this.listeners.size === 0 || !this.player) return;
       try {

@@ -16,6 +16,14 @@
       "tintColor": "1ED760",
       "versions": [
         {
+          "version": "1.4.1",
+          "date": "2026-12-10",
+          "downloadURL": "https://github.com/woutype/WouFY.no/releases/download/v1.4.1/woufy.ipa",
+          "apkDownloadURL": "https://github.com/woutype/WouFY.no/releases/download/v1.4.1/woufy.apk",
+          "localizedDescription": "Мгновенное переключение треков без 1.5-секундной задержки: сохранение работающего AVAudioEngine без пересборки графа при совпадении формата, фоновое открытие AVAudioFile без фризов UI, кэш AVAudioSession и атомарный нативный loadAndPlay за один вызов моста",
+          "size": 12615000
+        },
+        {
           "version": "1.4.0",
           "date": "2026-12-10",
           "downloadURL": "https://github.com/woutype/WouFY.no/releases/download/v1.4.0/woufy.ipa",

@@ -13,6 +13,8 @@ export interface PlayerStatus {
 
 export interface PlayerLike {
   replace(source: { uri: string } | null): void;
+  /** Атомарная быстрая загрузка + мгновенный старт за 1 вызов нативного моста (FxPlayer) */
+  loadAndPlay?(uri: string, seekTo?: number): void;
   play(): void;
   pause(): void;
   seekTo(seconds: number): Promise<void>;
