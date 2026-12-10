@@ -270,7 +270,9 @@ public class WoufyFXModule: Module {
 
     AsyncFunction("activateSession") { () -> Void in
       let s = AVAudioSession.sharedInstance()
-      try? s.setCategory(.playback, mode: .default, options: [])
+      // .longFormAudio помечает WouFY.no как полноценный музыкальный плеер (как Spotify/Apple Music),
+      // чтобы короткий тап по Dynamic Island открывал приложение
+      try? s.setCategory(.playback, mode: .default, policy: .longFormAudio, options: [])
       try? s.setActive(true)
     }.runOnQueue(DispatchQueue.main)
 

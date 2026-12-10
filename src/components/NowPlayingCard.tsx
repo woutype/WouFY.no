@@ -9,6 +9,8 @@ import { colors, radius, type } from '../theme';
 import { CoverArt, FullCover, Glass, IconButton, PressableScale } from './ui';
 import { ArtworkCarousel } from './ArtworkCarousel';
 import { PlayerControls } from './PlayerControls';
+import { UpcomingQueueView } from './UpcomingQueueView';
+import { SheetMode } from './SheetPanel';
 import { usePosition } from '../hooks/useAudioController';
 
 interface Props {
@@ -20,12 +22,13 @@ interface Props {
   expanded: boolean;
   /** завершить жест: куда «долетает» карточка */
   onSettle: (target: 0 | 1) => void;
-  onOpenSheet: (mode: 'queue' | 'lyrics' | 'stats') => void;
+  onOpenSheet: (mode: SheetMode) => void;
   onOpenSettings: () => void;
   onArtistPress: (artist: string) => void;
   onEditBpm: () => void;
   onEditTags?: () => void;
   onShareTrack?: () => void;
+  onClearFilter?: () => void;
   bpm?: number;
   bpmSource?: 'manual' | 'tag' | 'auto';
   hasUpdate?: boolean;
@@ -88,13 +91,54 @@ export const NowPlayingCard: React.FC<Props> = ({
   onEditBpm,
   onEditTags,
   onShareTrack,
+  onClearFilter,
   bpm,
   bpmSource,
   hasUpdate,
 }) => {
   const track = state.queue[state.index];
   const [showWave, setShowWave] = useState(false);
+  const [showFlipQueue, setShowFlipQueue] = useState(false);
+  const flipAnim = useRef(new Animated.Value(0)).current;
   const range = m.collapsedTop;
+
+  const setFlipped = (next: boolean) => {
+    setShowFlipQueue(next);
+    Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light);
+    Animated.spring(flipAnim, {
+      toValue: next ? 1 : 0,
+      useNativeDriver: true,
+      damping: 20,
+      stiffness: 185,
+      mass: 0.9,
+    }).start();
+  };
+
+  useEffect(() => {
+    if (!expanded && showFlipQueue) {
+      setShowFlipQueue(false);
+      flipAnim.setValue(0);
+    }
+  }, [expanded, showFlipQueue, flipAnim]);
+
+  const frontRotateX = flipAnim.interpolate({
+    inputRange: [0, 1],
+    outputRange: ['0deg', '180deg'],
+  });
+  const backRotateX = flipAnim.interpolate({
+    inputRange: [0, 1],
+    outputRange: ['180deg', '360deg'],
+  });
+  const frontFlipOpacity = flipAnim.interpolate({
+    inputRange: [0, 0.49, 0.51, 1],
+    outputRange: [1, 1, 0, 0],
+    extrapolate: 'clamp',
+  });
+  const backFlipOpacity = flipAnim.interpolate({
+    inputRange: [0, 0.49, 0.51, 1],
+    outputRange: [0, 0, 1, 1],
+    extrapolate: 'clamp',
+  });
 
   // актуальное значение прогресса (нужно, чтобы подхватить жест посреди анимации)
   const lastE = useRef(1);
@@ -408,34 +452,99 @@ export const NowPlayingCard: React.FC<Props> = ({
         <View style={{ height: m.bottom }} />
       </Animated.View>
 
-      {/* Обложка-карусель (видна, когда плеер раскрыт) */}
+      {/* Обложка-карусель + 3D-переворот на 180° по оси X в Очередь */}
       <Animated.View
-        style={[styles.abs, { top: m.coverTop, left: (m.W - m.cover) / 2, opacity: carouselOpacity }]}
-        pointerEvents={expanded ? 'auto' : 'none'}
+        style={[
+          styles.abs,
+          {
+            top: m.coverTop,
+            left: (m.W - m.cover) / 2,
+            width: m.cover,
+            height: m.cover,
+            opacity: carouselOpacity,
+          },
+        ]}
+        pointerEvents={expanded ? 'box-none' : 'none'}
       >
-        <ArtworkCarousel
-          queue={state.queue}
-          index={state.index}
-          size={m.cover}
-          isPlaying={state.isPlaying}
-          showWaveform={showWave && expanded}
-          onNext={() => engine.next()}
-          onPrevious={() => engine.previous(true)}
-          onDragDownGrant={() => {
-            e.stopAnimation();
-            base.current = lastE.current;
-          }}
-          onDragDownMove={(dy) => {
-            e.setValue(clamp(base.current - dy / range, 0, 1));
-          }}
-          onDragDownRelease={(dy, vy) => {
-            const now = clamp(base.current - dy / range, 0, 1);
-            const projected = now + -vy * 0.3;
-            const target: 0 | 1 = projected > 0.5 ? 1 : 0;
-            if (target !== (expanded ? 1 : 0)) Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light);
-            onSettle(target);
-          }}
-        />
+        {/* Лицевая сторона: обложка-карусель */}
+        <Animated.View
+          style={[
+            StyleSheet.absoluteFill,
+            {
+              opacity: frontFlipOpacity,
+              backfaceVisibility: 'hidden',
+              transform: [{ perspective: 1000 }, { rotateX: frontRotateX }],
+            },
+          ]}
+          pointerEvents={expanded && !showFlipQueue ? 'auto' : 'none'}
+        >
+          <ArtworkCarousel
+            queue={state.queue}
+            index={state.index}
+            size={m.cover}
+            isPlaying={state.isPlaying}
+            showWaveform={showWave && expanded}
+            onNext={() => engine.next()}
+            onPrevious={() => engine.previous(true)}
+            onTapCover={() => setFlipped(true)}
+            onDragDownGrant={() => {
+              e.stopAnimation();
+              base.current = lastE.current;
+            }}
+            onDragDownMove={(dy) => {
+              e.setValue(clamp(base.current - dy / range, 0, 1));
+            }}
+            onDragDownRelease={(dy, vy) => {
+              const now = clamp(base.current - dy / range, 0, 1);
+              const projected = now + -vy * 0.3;
+              const target: 0 | 1 = projected > 0.5 ? 1 : 0;
+              if (target !== (expanded ? 1 : 0)) Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light);
+              onSettle(target);
+            }}
+          />
+        </Animated.View>
+
+        {/* Обратная сторона: карточка Очереди (тап по шапке или выбор трека плавно переворачивает обратно) */}
+        <Animated.View
+          style={[
+            StyleSheet.absoluteFill,
+            {
+              opacity: backFlipOpacity,
+              backfaceVisibility: 'hidden',
+              transform: [{ perspective: 1000 }, { rotateX: backRotateX }],
+            },
+          ]}
+          pointerEvents={expanded && showFlipQueue ? 'auto' : 'none'}
+        >
+          <Glass radius={28} intensity={75} style={styles.flipCard}>
+            <Pressable style={styles.flipHeader} onPress={() => setFlipped(false)}>
+              <View style={styles.flipHeaderLeft}>
+                <Ionicons name="list" size={16} color={colors.accent} />
+                <Text style={styles.flipHeaderTitle}>Очередь</Text>
+                <Text style={styles.flipHeaderSub} numberOfLines={1}>тапните, чтобы вернуть</Text>
+              </View>
+              <View style={styles.flipCloseBtn}>
+                <Ionicons name="close" size={16} color={colors.text} />
+              </View>
+            </Pressable>
+            <UpcomingQueueView
+              compact
+              queue={state.queue}
+              currentIndex={state.index}
+              isPlaying={state.isPlaying}
+              shuffle={state.shuffle}
+              repeat={state.repeat}
+              upNextCount={state.upNextCount}
+              activeFilterLabel={state.activeFilterLabel}
+              onSelectTrack={(qi) => {
+                engine.playIndex(qi);
+                setFlipped(false);
+              }}
+              onEnqueueNext={(t) => engine.enqueueNextTrack(t.id)}
+              onClearFilter={onClearFilter}
+            />
+          </Glass>
+        </Animated.View>
       </Animated.View>
 
       {/* Мини-плеер */}
@@ -594,6 +703,35 @@ const styles = StyleSheet.create({
     backgroundColor: '#34C759',
     borderWidth: 1.5,
     borderColor: '#0A0A0B',
+  },
+  flipCard: {
+    flex: 1,
+    backgroundColor: 'rgba(18, 18, 22, 0.88)',
+    borderWidth: 1,
+    borderColor: 'rgba(255, 255, 255, 0.14)',
+    overflow: 'hidden',
+  },
+  flipHeader: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    paddingHorizontal: 14,
+    paddingTop: 12,
+    paddingBottom: 8,
+    borderBottomWidth: StyleSheet.hairlineWidth,
+    borderBottomColor: 'rgba(255, 255, 255, 0.1)',
+  },
+  flipHeaderLeft: { flexDirection: 'row', alignItems: 'center', gap: 7, flex: 1 },
+  flipHeaderTitle: { ...type.headline, fontSize: 15, color: colors.text },
+  flipHeaderSub: { ...type.caption, fontSize: 10.5, color: colors.text3, flexShrink: 1 },
+  flipCloseBtn: {
+    width: 26,
+    height: 26,
+    borderRadius: 13,
+    backgroundColor: 'rgba(255, 255, 255, 0.1)',
+    alignItems: 'center',
+    justifyContent: 'center',
+    marginLeft: 8,
   },
 });
 

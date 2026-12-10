@@ -564,6 +564,7 @@ interface Props {
   onPlay: (index: number, track?: TrackFile) => void;
   onPlayTrackWithSeek?: (track: TrackFile, seekTime?: number) => void;
   onMove: (from: number, to: number) => void;
+  onEnqueueNext?: (track: TrackFile) => void;
   onRefresh: () => Promise<void>;
   onDeleteTrack?: (track: TrackFile) => Promise<void> | void;
   bottomPad: number;
@@ -602,6 +603,7 @@ export const QueueView: React.FC<Props> = ({
   onPlay,
   onPlayTrackWithSeek,
   onMove,
+  onEnqueueNext,
   onRefresh,
   onDeleteTrack,
   bottomPad,
@@ -708,8 +710,8 @@ export const QueueView: React.FC<Props> = ({
   pinnedRef.current = pinned;
   const bottomRef = useRef(bottomPad);
   bottomRef.current = bottomPad;
-  const cbs = useRef({ onMove, onPlay });
-  cbs.current = { onMove, onPlay };
+  const cbs = useRef({ onMove, onPlay, onEnqueueNext });
+  cbs.current = { onMove, onPlay, onEnqueueNext };
   const LIST_TOP = 4; // paddingTop списка
 
   const qiToVisual = (qi: number) => (pinnedRef.current ? Math.max(0, qi - 1) : qi);
@@ -852,9 +854,14 @@ export const QueueView: React.FC<Props> = ({
     [localTracks, currentTrackId, currentIndex]
   );
 
-  /* ───────── Каплевидный перелёт трека на место «следующего» при свайпе влево ───────── */
+  /* ───────── Добавление трека следующим (FIFO) при свайпе влево ───────── */
   const handlePlayNextSwipe = useCallback(
     (fromQi: number, track: TrackFile) => {
+      if (cbs.current.onEnqueueNext) {
+        Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success);
+        cbs.current.onEnqueueNext(track);
+        return;
+      }
       const list = localRef.current;
       if (fromQi < 0 || fromQi >= list.length) return;
       const curIdx = currentTrackIndex >= 0 ? currentTrackIndex : Math.max(0, currentIndex);

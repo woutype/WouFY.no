@@ -4,12 +4,13 @@ import { TrackFile } from '../types';
 import { splitArtists } from './queueOrder';
 import { isInternetAccessEnabled } from './networkAccess';
 
-const AVATARS_FILE = `${DATA_DIR}artist_avatars_v6.json`;
+const AVATARS_FILE = `${DATA_DIR}artist_avatars_v7.json`;
+const AVATARS_IMG_DIR = `${DATA_DIR}artist_avatars/`;
 
 const SAFARI_UA =
   'Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Mobile/15E148 Safari/604.1';
 
-// Официальные проверенные портреты артистов из Apple Music Connect (мгновенная загрузка без задержек)
+// Официальные проверенные портреты артистов (мгновенная загрузка)
 const VERIFIED_ARTIST_AVATARS: Record<string, string> = {
   nextime:
     'https://is1-ssl.mzstatic.com/image/thumb/AMCArtistImages221/v4/e5/09/a9/e509a98a-a348-a788-9027-51fcad5601e8/file_cropped.png/500x500bb.jpg',
@@ -21,16 +22,24 @@ const VERIFIED_ARTIST_AVATARS: Record<string, string> = {
     'https://is1-ssl.mzstatic.com/image/thumb/AMCArtistImages211/v4/73/2d/a0/732da044-3496-a11c-b6ec-f3f493e9abda/ami-identity-f74de44858acf4e46cf73df69aa7c4f8-2026-08-31T19-01-28.637Z_cropped.png/500x500bb.jpg',
 };
 
-// В памяти кэш: нормализованное имя артиста -> URL портрета
+// В памяти кэш: нормализованное имя артиста -> локальный file:// или https:// URL портрета
 const memoryCache = new Map<string, string>();
-// Временный отрицательный кэш (60 сек), чтобы не спамить запросы, но повторить при появлении сети
 const failedAt = new Map<string, number>();
-const FAIL_TTL_MS = 60_000;
+const FAIL_TTL_MS = 45_000;
 
 let isLoaded = false;
 let initPromise: Promise<void> | null = null;
 const inFlight = new Map<string, Promise<string | null>>();
 let saveTimer: ReturnType<typeof setTimeout> | null = null;
+
+function hashStr(s: string): string {
+  let h = 2166136261;
+  for (let i = 0; i < s.length; i++) {
+    h ^= s.charCodeAt(i);
+    h = Math.imul(h, 16777619);
+  }
+  return (h >>> 0).toString(16);
+}
 
 function normalizeArtist(artist: string): string {
   if (!artist) return '';
@@ -70,18 +79,30 @@ function titlesOverlap(a: string, b: string): boolean {
 
 /**
  * Строгая проверка URL портрета артиста:
- * пропускает Apple Music (AMCArtistImages / Features), TheAudioDB, Wikimedia/Wikipedia и Deezer artist;
- * отсекает обложки альбомов/синглов (/image/thumb/Music..., /images/cover/) и заглушки.
+ * пропускает Genius (images.genius.com / t2.genius.com), Apple Music (AMCArtistImages / Features),
+ * TheAudioDB, Wikimedia и Deezer artist; отсекает обложки треков (/image/thumb/Music...) и заглушки.
  */
 function isValidArtistPortraitUrl(url: string | undefined | null): url is string {
-  if (!url || typeof url !== 'string' || !url.startsWith('http')) return false;
+  if (!url || typeof url !== 'string') return false;
+  if (url.startsWith('file://')) return true;
+  if (!url.startsWith('http')) return false;
   const lower = url.toLowerCase();
 
-  if (lower.includes('apple-music-share') || lower.includes('default_') || lower.includes('placeholder')) {
+  if (
+    lower.includes('default_avatar') ||
+    lower.includes('apple-music-share') ||
+    lower.includes('default_') ||
+    lower.includes('placeholder')
+  ) {
     return false;
   }
 
-  // Apple Music CDN: только портреты артистов, никогда не обложки релизов (/Music...)
+  // Genius CDN (работает в РФ без VPN, отлично знает СНГ и мировых артистов)
+  if (lower.includes('genius.com') || lower.includes('rapgenius.com')) {
+    return !lower.includes('default_avatar') && !lower.includes('assets.genius.com/images/default');
+  }
+
+  // Apple Music CDN: только портреты артистов, никогда не обложки релизов
   if (lower.includes('mzstatic.com')) {
     if (
       lower.includes('/image/thumb/music') ||
@@ -93,7 +114,7 @@ function isValidArtistPortraitUrl(url: string | undefined | null): url is string
     return lower.includes('amcartistimages') || lower.includes('/image/thumb/features');
   }
 
-  // TheAudioDB — выделенный URL портрета артиста
+  // TheAudioDB
   if (lower.includes('theaudiodb.com') || lower.includes('r2.theaudiodb.com')) {
     return true;
   }
@@ -103,7 +124,7 @@ function isValidArtistPortraitUrl(url: string | undefined | null): url is string
     return !lower.endsWith('.svg') && !lower.includes('disambig') && !lower.includes('question_book');
   }
 
-  // Deezer CDN: только /images/artist/<hash>/...
+  // Deezer CDN
   if (lower.includes('dzcdn.net') || lower.includes('deezer.com')) {
     if (
       lower.includes('2e018122cb56986277102d2041a592c8') ||
@@ -144,6 +165,64 @@ async function fetchWithTimeout(url: string, timeoutMs = 6500, headers?: Record<
   }
 }
 
+/**
+ * Скачивает портрет локально в artist_avatars/<hash>.jpg с правильным User-Agent,
+ * чтобы iOS <Image> открывал file:// мгновенно и никогда не получал HTTP 403.
+ */
+async function cachePortraitLocally(norm: string, remoteUrl: string): Promise<string> {
+  try {
+    await ensureDataDir();
+    const dirInfo = await FileSystem.getInfoAsync(AVATARS_IMG_DIR);
+    if (!dirInfo.exists) {
+      await FileSystem.makeDirectoryAsync(AVATARS_IMG_DIR, { intermediates: true });
+    }
+    const localPath = `${AVATARS_IMG_DIR}art_${hashStr(norm)}.jpg`;
+    const res = await FileSystem.downloadAsync(remoteUrl, localPath, {
+      headers: { 'User-Agent': SAFARI_UA },
+    });
+    if (res.status >= 200 && res.status < 300) {
+      const info = await FileSystem.getInfoAsync(localPath);
+      if (info.exists && 'size' in info && (info.size ?? 0) > 1024) {
+        return localPath;
+      }
+    }
+    await FileSystem.deleteAsync(localPath, { idempotent: true }).catch(() => {});
+  } catch {
+    // фоллбек на remoteUrl
+  }
+  return remoteUrl;
+}
+
+/** 1. Genius Multi-Search API: работает в РФ без VPN, отличное покрытие СНГ и мировых артистов */
+async function findGeniusPortrait(clean: string): Promise<string | null> {
+  const cleanNorm = normCompare(clean);
+  try {
+    const url = `https://genius.com/api/search/multi?per_page=5&q=${encodeURIComponent(clean)}`;
+    const res = await fetchWithTimeout(url, 6000, {
+      'User-Agent': SAFARI_UA,
+      Accept: 'application/json',
+    });
+    if (!res.ok) return null;
+    const json = await res.json();
+    const sections: any[] = json?.response?.sections || [];
+    const artistHits: any[] = [];
+    for (const sec of sections) {
+      if (sec?.type === 'artist' || sec?.type === 'top_hit') {
+        for (const h of sec?.hits || []) {
+          if (h?.type === 'artist' && h?.result) artistHits.push(h.result);
+        }
+      }
+    }
+    const exact = artistHits.find((a) => a?.name && normCompare(a.name) === cleanNorm);
+    const pic = exact?.image_url;
+    if (isValidArtistPortraitUrl(pic)) return pic;
+  } catch {
+    // ignore
+  }
+  return null;
+}
+
+/** 2. Apple Music Connect */
 async function extractAppleMusicPortrait(artistLinkUrl: string): Promise<string | null> {
   try {
     const res = await fetchWithTimeout(artistLinkUrl, 7000, {
@@ -152,10 +231,8 @@ async function extractAppleMusicPortrait(artistLinkUrl: string): Promise<string 
       Accept: 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
     });
     if (!res.ok) return null;
-    const rawHtml = await res.text();
-    const html = rawHtml.replace(/\\\//g, '/');
+    const html = (await res.text()).replace(/\\\//g, '/');
 
-    // 1. Сначала ищем официальный AMCArtistImages в любом месте HTML/JSON (самый надёжный портрет артиста)
     const amcMatches = html.match(
       /https:\/\/is\d+-ssl\.mzstatic\.com\/image\/thumb\/AMCArtistImages\d*\/[^"'\s<>\\]+?(?:\.(?:jpg|jpeg|png|webp)|\{w\}x\{h\}[^"'\s<>\\]*\.(?:jpg|jpeg|png|webp))/gi
     );
@@ -166,7 +243,6 @@ async function extractAppleMusicPortrait(artistLinkUrl: string): Promise<string 
       }
     }
 
-    // 2. og:image — только если это портрет (AMCArtistImages или Features), не обложка альбома
     const ogMatch =
       html.match(/<meta[^>]+property=["']og:image["'][^>]+content=["']([^"']+)["']/i) ||
       html.match(/<meta[^>]+content=["']([^"']+)["'][^>]+property=["']og:image["']/i);
@@ -175,7 +251,6 @@ async function extractAppleMusicPortrait(artistLinkUrl: string): Promise<string 
       if (isValidArtistPortraitUrl(candidate)) return candidate;
     }
 
-    // 3. Features-портрет из метаданных страницы артиста
     const featMatch = html.match(
       /https:\/\/is\d+-ssl\.mzstatic\.com\/image\/thumb\/Features\d*\/[^"'\s<>\\]+?(?:\.(?:jpg|jpeg|png|webp)|\{w\}x\{h\}[^"'\s<>\\]*\.(?:jpg|jpeg|png|webp))/i
     );
@@ -186,6 +261,99 @@ async function extractAppleMusicPortrait(artistLinkUrl: string): Promise<string 
   } catch {
     // ignore
   }
+  return null;
+}
+
+async function findAppleArtistUrl(clean: string, sampleTitle?: string): Promise<string | undefined> {
+  const cleanNorm = normCompare(clean);
+  const countries = ['RU', 'US'] as const;
+
+  if (sampleTitle) {
+    const cleanedTitle = cleanTrackTitle(sampleTitle);
+    for (const country of countries) {
+      try {
+        const songUrl = `https://itunes.apple.com/search?term=${encodeURIComponent(`${clean} ${cleanedTitle}`)}&entity=song&country=${country}&limit=8`;
+        const songRes = await fetchWithTimeout(songUrl, 5000);
+        if (!songRes.ok) continue;
+        const songData = await songRes.json();
+        const songs: any[] = songData?.results || [];
+        const exactBoth = songs.find(
+          (s) =>
+            s.artistName &&
+            normCompare(s.artistName) === cleanNorm &&
+            s.trackName &&
+            titlesOverlap(s.trackName, sampleTitle) &&
+            s.artistViewUrl
+        );
+        if (exactBoth?.artistViewUrl) return exactBoth.artistViewUrl;
+      } catch {
+        // ignore
+      }
+    }
+  }
+
+  for (const country of countries) {
+    try {
+      const itunesUrl = `https://itunes.apple.com/search?term=${encodeURIComponent(clean)}&entity=musicArtist&country=${country}&limit=10`;
+      const res = await fetchWithTimeout(itunesUrl, 5500);
+      if (!res.ok) continue;
+      const data = await res.json();
+      const results: any[] = data?.results || [];
+      const exactMatches = results.filter((r) => r.artistName && normCompare(r.artistName) === cleanNorm && r.artistLinkUrl);
+      if (exactMatches.length === 0) continue;
+      const match = exactMatches.find((r) => r.artistName.trim() === clean) || exactMatches[0];
+      if (match?.artistLinkUrl) return match.artistLinkUrl;
+    } catch {
+      // ignore
+    }
+  }
+
+  return undefined;
+}
+
+/** 3. TheAudioDB */
+async function findAudioDbPortrait(clean: string): Promise<string | null> {
+  const cleanNorm = normCompare(clean);
+  try {
+    const url = `https://www.theaudiodb.com/api/v1/json/2/search.php?s=${encodeURIComponent(clean)}`;
+    const res = await fetchWithTimeout(url, 5500);
+    if (!res.ok) return null;
+    const json = await res.json();
+    const list: any[] = json?.artists || [];
+    const match = list.find(
+      (a) =>
+        (a?.strArtist && normCompare(a.strArtist) === cleanNorm) ||
+        (a?.strArtistAlternate && normCompare(a.strArtistAlternate) === cleanNorm)
+    );
+    const thumb = match?.strArtistThumb || match?.strArtistCutout;
+    if (isValidArtistPortraitUrl(thumb)) return thumb;
+  } catch {
+    // ignore
+  }
+  return null;
+}
+
+/** 4. Deezer API */
+async function findDeezerArtistPortrait(clean: string, sampleTitle?: string): Promise<string | null> {
+  const cleanNorm = normCompare(clean);
+  try {
+    const deezerUrl = `https://api.deezer.com/search/artist?q=${encodeURIComponent(clean)}&limit=15`;
+    const res = await fetchWithTimeout(deezerUrl, 4000);
+    if (res.ok) {
+      const json = await res.json();
+      const list: any[] = json?.data || [];
+      const exactMatches = list
+        .filter((item) => item?.name && normCompare(item.name) === cleanNorm)
+        .sort((a, b) => (Number(b?.nb_fan) || 0) - (Number(a?.nb_fan) || 0));
+      for (const item of exactMatches) {
+        const pic = item?.picture_xl || item?.picture_big || item?.picture_medium;
+        if (isValidArtistPortraitUrl(pic)) return pic;
+      }
+    }
+  } catch {
+    // ignore
+  }
+  void sampleTitle;
   return null;
 }
 
@@ -212,7 +380,7 @@ export function initArtistAvatars(): Promise<void> {
         }
       }
     } catch {
-      // игнорируем ошибку чтения
+      // ignore
     } finally {
       isLoaded = true;
     }
@@ -234,14 +402,11 @@ function scheduleSave(): void {
       }
       await FileSystem.writeAsStringAsync(AVATARS_FILE, JSON.stringify(obj));
     } catch {
-      // игнорируем ошибку сохранения
+      // ignore
     }
   }, 800);
 }
 
-/**
- * Синхронное чтение из памяти для мгновенного рендера без мигания
- */
 export function getCachedArtistAvatar(artist: string): string | null {
   const norm = normalizeArtist(artist);
   if (!norm) return null;
@@ -251,170 +416,6 @@ export function getCachedArtistAvatar(artist: string): string | null {
   return val && val.length > 0 ? val : null;
 }
 
-async function findAppleArtistUrl(clean: string, sampleTitle?: string): Promise<string | undefined> {
-  const cleanNorm = normCompare(clean);
-  const countries = ['RU', 'US'] as const;
-
-  // 1. Уточнение артиста через его реальный трек (отсекает однофамильцев)
-  if (sampleTitle) {
-    const cleanedTitle = cleanTrackTitle(sampleTitle);
-    for (const country of countries) {
-      try {
-        const songUrl = `https://itunes.apple.com/search?term=${encodeURIComponent(`${clean} ${cleanedTitle}`)}&entity=song&country=${country}&limit=8`;
-        const songRes = await fetchWithTimeout(songUrl, 5000);
-        if (!songRes.ok) continue;
-        const songData = await songRes.json();
-        const songs: any[] = songData?.results || [];
-        const exactBoth = songs.find(
-          (s) =>
-            s.artistName &&
-            normCompare(s.artistName) === cleanNorm &&
-            s.trackName &&
-            titlesOverlap(s.trackName, sampleTitle) &&
-            s.artistViewUrl
-        );
-        if (exactBoth?.artistViewUrl) return exactBoth.artistViewUrl;
-      } catch {
-        // пробуем следующую страну
-      }
-    }
-  }
-
-  // 2. Поиск артиста по точному имени
-  for (const country of countries) {
-    try {
-      const itunesUrl = `https://itunes.apple.com/search?term=${encodeURIComponent(clean)}&entity=musicArtist&country=${country}&limit=10`;
-      const res = await fetchWithTimeout(itunesUrl, 5500);
-      if (!res.ok) continue;
-      const data = await res.json();
-      const results: any[] = data?.results || [];
-      const exactMatches = results.filter((r) => r.artistName && normCompare(r.artistName) === cleanNorm && r.artistLinkUrl);
-      if (exactMatches.length === 0) continue;
-
-      const match =
-        exactMatches.find((r) => r.artistName.trim() === clean) ||
-        exactMatches.find(
-          (r) =>
-            r.primaryGenreName?.includes('Хип') ||
-            r.primaryGenreName?.includes('Hip') ||
-            r.primaryGenreName?.includes('Поп') ||
-            r.primaryGenreName?.includes('Pop') ||
-            r.primaryGenreName?.includes('Рок') ||
-            r.primaryGenreName?.includes('Rock')
-        ) ||
-        exactMatches[0];
-      if (match?.artistLinkUrl) return match.artistLinkUrl;
-    } catch {
-      // ignore
-    }
-  }
-
-  return undefined;
-}
-
-/** TheAudioDB: глобально доступен (в т.ч. в РФ без VPN), отдаёт строго портрет артиста */
-async function findAudioDbPortrait(clean: string): Promise<string | null> {
-  const cleanNorm = normCompare(clean);
-  try {
-    const url = `https://www.theaudiodb.com/api/v1/json/2/search.php?s=${encodeURIComponent(clean)}`;
-    const res = await fetchWithTimeout(url, 5500);
-    if (!res.ok) return null;
-    const json = await res.json();
-    const list: any[] = json?.artists || [];
-    const match = list.find(
-      (a) =>
-        (a?.strArtist && normCompare(a.strArtist) === cleanNorm) ||
-        (a?.strArtistAlternate && normCompare(a.strArtistAlternate) === cleanNorm)
-    );
-    const thumb = match?.strArtistThumb || match?.strArtistCutout;
-    if (isValidArtistPortraitUrl(thumb)) return thumb;
-  } catch {
-    // ignore
-  }
-  return null;
-}
-
-const MUSIC_HINT_RE =
-  /музыкант|певец|певица|рэпер|исполнител|диджей|группа|продюсер|композитор|хип-хоп|поп-|рок-|singer|rapper|musician|band|dj|producer|songwriter|hip[- ]hop|vocalist|artist/i;
-
-/** Wikipedia REST API (RU → EN): работает без VPN, принимается только если статья реально о музыканте/группе */
-async function findWikipediaPortrait(clean: string): Promise<string | null> {
-  const langs = /[а-яё]/i.test(clean) ? ['ru', 'en'] : ['en', 'ru'];
-  for (const lang of langs) {
-    const titles = lang === 'ru' ? [clean, `${clean} (музыкант)`, `${clean} (рэпер)`, `${clean} (певец)`] : [clean, `${clean} (musician)`, `${clean} (rapper)`, `${clean} (singer)`];
-    for (const t of titles) {
-      try {
-        const url = `https://${lang}.wikipedia.org/api/rest_v1/page/summary/${encodeURIComponent(t)}`;
-        const res = await fetchWithTimeout(url, 4500, { 'User-Agent': 'WouFY/1.3 (music player)' });
-        if (!res.ok) continue;
-        const data = await res.json();
-        if (data?.type === 'disambiguation') continue;
-        const bio = `${data?.description ?? ''} ${data?.extract ?? ''}`;
-        if (!MUSIC_HINT_RE.test(bio)) continue;
-        const src = data?.thumbnail?.source || data?.originalimage?.source;
-        if (isValidArtistPortraitUrl(src)) return src;
-      } catch {
-        // ignore
-      }
-    }
-  }
-  return null;
-}
-
-async function findDeezerArtistPortrait(clean: string, sampleTitle?: string): Promise<string | null> {
-  const cleanNorm = normCompare(clean);
-
-  if (sampleTitle) {
-    try {
-      const cleanedTitle = cleanTrackTitle(sampleTitle);
-      const dzTrackUrl = `https://api.deezer.com/search?q=${encodeURIComponent(`artist:"${clean}" track:"${cleanedTitle}"`)}&limit=8`;
-      const trRes = await fetchWithTimeout(dzTrackUrl, 4000);
-      if (trRes.ok) {
-        const trJson = await trRes.json();
-        const trList: any[] = trJson?.data || [];
-        const matched = trList.find(
-          (item) =>
-            item?.artist?.name &&
-            normCompare(item.artist.name) === cleanNorm &&
-            (!item.title || titlesOverlap(item.title, sampleTitle))
-        );
-        const pic = matched?.artist?.picture_xl || matched?.artist?.picture_big || matched?.artist?.picture_medium;
-        if (isValidArtistPortraitUrl(pic)) return pic;
-      }
-    } catch {
-      // ignore
-    }
-  }
-
-  try {
-    const deezerUrl = `https://api.deezer.com/search/artist?q=${encodeURIComponent(clean)}&limit=15`;
-    const res = await fetchWithTimeout(deezerUrl, 4000);
-    if (res.ok) {
-      const json = await res.json();
-      const list: any[] = json?.data || [];
-      const exactMatches = list
-        .filter((item) => item?.name && normCompare(item.name) === cleanNorm)
-        .sort((a, b) => (Number(b?.nb_fan) || 0) - (Number(a?.nb_fan) || 0));
-
-      for (const item of exactMatches) {
-        const pic = item?.picture_xl || item?.picture_big || item?.picture_medium;
-        if (isValidArtistPortraitUrl(pic)) return pic;
-      }
-    }
-  } catch {
-    // ignore
-  }
-
-  return null;
-}
-
-/**
- * Загрузить официальную аватарку (портрет) артиста:
- * 1) Apple Music Connect (строго AMCArtistImages / Features, обложки релизов отсекаются)
- * 2) TheAudioDB (работает в РФ без VPN, выделенный портрет артиста)
- * 3) Deezer API (уточнение по треку + сортировка тёзок по популярности)
- * 4) Wikipedia (только подтверждённые музыканты/группы)
- */
 export async function getArtistAvatar(artist: string, tracks?: TrackFile[]): Promise<string | null> {
   const norm = normalizeArtist(artist);
   if (!norm) return null;
@@ -425,7 +426,15 @@ export async function getArtistAvatar(artist: string, tracks?: TrackFile[]): Pro
   await initArtistAvatars();
 
   const cached = memoryCache.get(norm);
-  if (cached && cached.length > 0) return cached;
+  if (cached && cached.length > 0) {
+    if (cached.startsWith('file://')) {
+      const info = await FileSystem.getInfoAsync(cached).catch(() => null);
+      if (info?.exists) return cached;
+      memoryCache.delete(norm);
+    } else {
+      return cached;
+    }
+  }
 
   const lastFail = failedAt.get(norm);
   if (lastFail && Date.now() - lastFail < FAIL_TTL_MS) return null;
@@ -441,35 +450,33 @@ export async function getArtistAvatar(artist: string, tracks?: TrackFile[]): Pro
     const artistTracks = findArtistTracks(norm, tracks);
     const sampleTitle = artistTracks.find((t) => t.title && t.title.trim().length > 0)?.title?.trim();
 
-    const saveAndReturn = (url: string) => {
+    const saveAndReturn = async (remoteUrl: string) => {
       failedAt.delete(norm);
-      memoryCache.set(norm, url);
+      const stored = await cachePortraitLocally(norm, remoteUrl);
+      memoryCache.set(norm, stored);
       scheduleSave();
-      return url;
+      return stored;
     };
 
-    // 1. Apple Music Connect (приоритет — самые качественные портреты)
-    try {
-      const artistLinkUrl = await findAppleArtistUrl(clean, sampleTitle);
-      if (artistLinkUrl) {
-        const portraitUrl = await extractAppleMusicPortrait(artistLinkUrl);
-        if (isValidArtistPortraitUrl(portraitUrl)) return saveAndReturn(portraitUrl);
-      }
-    } catch {
-      // ignore
-    }
+    // 1. Параллельно Genius (работает в РФ без VPN, лучшее покрытие СНГ) и Apple Music Connect
+    const [geniusPic, applePic] = await Promise.all([
+      findGeniusPortrait(clean).catch(() => null),
+      (async () => {
+        const link = await findAppleArtistUrl(clean, sampleTitle);
+        return link ? extractAppleMusicPortrait(link) : null;
+      })().catch(() => null),
+    ]);
 
-    // 2. Параллельно TheAudioDB и Deezer (AudioDB работает в РФ без VPN, Deezer — глобально)
+    if (isValidArtistPortraitUrl(applePic)) return saveAndReturn(applePic);
+    if (isValidArtistPortraitUrl(geniusPic)) return saveAndReturn(geniusPic);
+
+    // 2. Запасные источники: TheAudioDB + Deezer
     const [audioDbPic, deezerPic] = await Promise.all([
       findAudioDbPortrait(clean).catch(() => null),
       findDeezerArtistPortrait(clean, sampleTitle).catch(() => null),
     ]);
     if (isValidArtistPortraitUrl(audioDbPic)) return saveAndReturn(audioDbPic);
     if (isValidArtistPortraitUrl(deezerPic)) return saveAndReturn(deezerPic);
-
-    // 3. Wikipedia (проверенные статьи о музыкантах/группах)
-    const wikiPic = await findWikipediaPortrait(clean).catch(() => null);
-    if (isValidArtistPortraitUrl(wikiPic)) return saveAndReturn(wikiPic);
 
     failedAt.set(norm, Date.now());
     return null;

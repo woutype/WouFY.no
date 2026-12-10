@@ -35,6 +35,10 @@ export interface EngineState {
   pinned: boolean;
   /** очередь вручную переставлялась поверх активного фильтра/сортировки */
   customReordered: boolean;
+  /** сколько треков пользователь вручную поставил следующими (FIFO: 2-й, затем 3-й и т.д.) */
+  upNextCount: number;
+  /** подпись активного фильтра очереди (если очередь сейчас ограничена фильтром) */
+  activeFilterLabel: string | null;
 }
 
 interface Transition {
@@ -228,6 +232,8 @@ export class AudioEngine {
       filtered: false,
       pinned: false,
       customReordered: false,
+      upNextCount: 0,
+      activeFilterLabel: null,
     };
     this.attachPlayers();
     this.timer = setInterval(this.tick, this.tickMs);
@@ -301,7 +307,7 @@ export class AudioEngine {
 
   /** Нужна ли обработка темпа/тона (иначе нативный time-pitch отключается — заметно меньше нагрузка на процессор) */
   private needTempo(): boolean {
-    return this.fxd.speed !== 1 || (this.dj.crossfadeEnabled && this.dj.bpmTransitionEnabled);
+    return this.fxd.speed !== 1 || (this.dj.crossfadeEnabled && (this.dj.bpmTransitionEnabled || Boolean(this.dj.mashupEnabled)));
   }
 
   /** Кэш последней выставленной скорости: повторная установка того же значения у AVPlayer = лишний провал звука */
@@ -745,17 +751,76 @@ export class AudioEngine {
     this.onTrackChange(this.currentTrack, this.upcoming());
   }
 
-  /** Переносит выбранный трек сразу после играющего («играть следующим») и возвращает новый индекс */
+  /** FIFO-очередь «Играть следующим»: если после трека 1 добавить трек 2, а потом трек 3, то порядок будет 1 → 2 → 3 */
+  private upNextIds: string[] = [];
+
+  private syncUpNextState(queue: TrackFile[], index: number): number {
+    if (this.upNextIds.length === 0) return 0;
+    const curId = queue[index]?.id;
+    const inQueue = new Set(queue.map((t) => t.id));
+    this.upNextIds = this.upNextIds.filter((id) => id !== curId && inQueue.has(id));
+    return this.upNextIds.length;
+  }
+
+  /** Добавляет трек в конец блока «Поставлены следующими» (FIFO) и возвращает его новый индекс в очереди */
   playNext(fromIndex: number): number {
     const q = this.state.queue;
     if (fromIndex < 0 || fromIndex >= q.length) return fromIndex;
+    const track = q[fromIndex];
+    if (!track) return fromIndex;
+    return this.enqueueNextTrack(track.id);
+  }
+
+  /** Добавляет любой трек библиотеки в конец блока «Поставлены следующими» (FIFO) — работает даже если в Треках открыт поиск */
+  enqueueNextTrack(trackId: string): number {
     const curIdx = this.state.index >= 0 ? this.state.index : 0;
-    if (fromIndex === curIdx) return fromIndex;
-    const targetIdx = fromIndex < curIdx ? curIdx : Math.min(q.length - 1, curIdx + 1);
-    if (fromIndex !== targetIdx) {
-      this.moveQueueItem(fromIndex, targetIdx);
+    const curId = this.state.queue[curIdx]?.id;
+    if (!trackId || trackId === curId) return curIdx;
+
+    let q = [...this.state.queue];
+    let fromIndex = q.findIndex((t) => t.id === trackId);
+    if (fromIndex < 0) {
+      const libTrack = this.library.find((t) => t.id === trackId);
+      if (!libTrack) return -1;
+      q.push(libTrack);
+      fromIndex = q.length - 1;
     }
-    return targetIdx;
+
+    // Убираем дубликат из upNextIds, если трек уже был там, и ставим в конец FIFO-блока
+    const prevCount = this.upNextIds.length;
+    const existed = this.upNextIds.includes(trackId);
+    this.upNextIds = this.upNextIds.filter((id) => id !== trackId);
+    const offset = existed ? Math.max(0, prevCount - 1) : prevCount;
+    this.upNextIds.push(trackId);
+
+    const desiredAfterCur = curIdx + 1 + offset;
+    const targetIdx = fromIndex < curIdx ? Math.min(q.length - 1, desiredAfterCur - 1) : Math.min(q.length - 1, desiredAfterCur);
+
+    const [item] = q.splice(fromIndex, 1);
+    let nextCurIdx = curIdx;
+    if (fromIndex < curIdx) nextCurIdx -= 1;
+    const insertAt = clamp(nextCurIdx + 1 + offset, 0, q.length);
+    q.splice(insertAt, 0, item);
+
+    // Обновляем базовый порядок (если очередь не отфильтрована)
+    const isFilteredOrSorted =
+      Boolean(this.query) || this.sortMode !== 'default' || this.searchLyrics || this.onlyWithLyrics || this.onlyWithArtwork;
+    if (!isFilteredOrSorted) {
+      const ids = q.map((t) => t.id);
+      if (this.state.shuffle) this.shufflePerm = ids;
+      else this.baseOrder = ids;
+    }
+
+    this.prep = null;
+    this.set({ queue: q, index: nextCurIdx, upNextCount: this.upNextIds.length });
+    setTimeout(() => this.persist(), 50);
+    this.onTrackChange(this.currentTrack, this.upcoming());
+    return insertAt;
+  }
+
+  /** Сбрасывает фильтр очереди и возвращает всю библиотеку без остановки текущего трека */
+  clearQueueFilter() {
+    this.setFilter({ query: '', searchLyrics: false, onlyWithLyrics: false, onlyWithArtwork: false });
   }
 
   /** Сбрасывает ручные перестановки треков и возвращает очередь к порядку текущего фильтра/сортировки */
@@ -828,6 +893,13 @@ export class AudioEngine {
     // При явном выборе режима сортировки (не default) отключаем shuffle
     const shuffle = ns !== 'default' ? false : this.state.shuffle;
     const d = this.deriveQueue(undefined, shuffle);
+    const upNextCount = this.syncUpNextState(d.queue, d.index);
+    const labelParts: string[] = [];
+    if (patch.query?.trim()) labelParts.push(`«${patch.query.trim()}»`);
+    else if (nq) labelParts.push(`«${nq}»`);
+    if (nol) labelParts.push('с текстом');
+    if (noa) labelParts.push('с обложкой');
+    const activeFilterLabel = labelParts.length > 0 ? labelParts.join(' · ') : null;
     this.prep = null;
     this.set({
       shuffle,
@@ -837,6 +909,8 @@ export class AudioEngine {
       sort: ns,
       filtered: nq.length > 0 || nsl || nol || noa,
       customReordered: false,
+      upNextCount,
+      activeFilterLabel,
     });
     this.onTrackChange(this.currentTrack, this.upcoming());
   }
@@ -883,7 +957,8 @@ export class AudioEngine {
         this.onlyWithLyrics = false;
         this.onlyWithArtwork = false;
         const d = this.deriveQueue(id, false);
-        this.set({ queue: d.queue, index: d.index, shuffle: false, filtered: false, pinned: d.pinned, customReordered: false });
+        const upNextCount = this.syncUpNextState(d.queue, d.index);
+        this.set({ queue: d.queue, index: d.index, shuffle: false, filtered: false, pinned: d.pinned, customReordered: false, upNextCount, activeFilterLabel: null });
         if (d.index >= 0) this.playIndex(d.index, seekTo);
       }
     }
@@ -911,8 +986,9 @@ export class AudioEngine {
     this.onlyWithLyrics = false;
     this.onlyWithArtwork = false;
     const d = this.deriveQueue(selectedId, false);
+    this.upNextIds = [];
     this.prep = null;
-    this.set({ queue: d.queue, index: d.index, sort: 'default', filtered: false, shuffle: false, pinned: d.pinned, customReordered: false });
+    this.set({ queue: d.queue, index: d.index, sort: 'default', filtered: false, shuffle: false, pinned: d.pinned, customReordered: false, upNextCount: 0, activeFilterLabel: null });
     this.playIndex(d.index);
   }
 
@@ -943,8 +1019,9 @@ export class AudioEngine {
     const token = ++this.playToken;
 
     // 1. Мгновенно переключаем визуальный UI (0ms): обложка, название, карточка и очередь обновляются без малейшей задержки
+    const upNextCount = this.syncUpNextState(this.state.queue, index);
     this.prep = null;
-    this.set({ index, isPlaying: true, duration: 0, player: this.A, mixing: false });
+    this.set({ index, isPlaying: true, duration: 0, player: this.A, mixing: false, upNextCount });
     this.updateLockScreen(this.A, t);
     this.onTrackChange(t, this.upcoming());
     this.persist();
@@ -1420,7 +1497,8 @@ export class AudioEngine {
 
     const cur = this.currentTrack;
     const nxt = this.state.queue[nextIdx];
-    const plan = planMix(this.tempoOf(cur), this.tempoOf(nxt), this.dj.bpmTransitionEnabled);
+    // В мэшапе всегда включаем подгон BPM, чтобы голос A и бит B жёстко совпадали по темпу
+    const plan = planMix(this.tempoOf(cur), this.tempoOf(nxt), this.dj.bpmTransitionEnabled || isMashup);
     const remaining = dur - pos;
     const avg = (plan.tempo ? plan.avgRateA : 1) * this.fxd.speed;
 
@@ -1565,7 +1643,7 @@ export class AudioEngine {
    */
   private driveSmoothTempo(t: Transition, p: number, _pos: number, now: number) {
     if (now - t.lastRateAt < FX_RATE_STEP_MS) return;
-    const base = ratesAt(t.plan, p);
+    const base = ratesAt(t.plan, p, t.mashup);
     let rateB = base.rateB;
 
     if (t.plan.beatSync && t.elapsedMs > 90 && !t.seeking) {
@@ -1674,9 +1752,10 @@ export class AudioEngine {
     statsService.finalizeCurrent(false);
     this.pushHistory(this.currentTrack?.id, t.toId);
     const track = this.state.queue[idx];
+    const upNextCount = this.syncUpNextState(this.state.queue, idx);
     safe(() => t.from.clearLockScreenControls());
     this.updateLockScreen(t.to, track);
-    this.set({ index: idx, player: t.to, duration: safe(() => t.to.duration) ?? 0 });
+    this.set({ index: idx, player: t.to, duration: safe(() => t.to.duration) ?? 0, upNextCount });
   }
 
   /** Завершает склейку: B становится основным (темп 1.0 = родной BPM), A останавливается */

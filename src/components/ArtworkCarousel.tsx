@@ -1,5 +1,5 @@
 import React, { useEffect, useMemo, useRef } from 'react';
-import { Animated, PanResponder, StyleSheet, View } from 'react-native';
+import { Animated, PanResponder, Pressable, StyleSheet, View } from 'react-native';
 import * as Haptics from 'expo-haptics';
 import { TrackFile } from '../types';
 import { FullCover } from './ui';
@@ -14,6 +14,7 @@ interface Props {
   showWaveform: boolean;
   onNext: () => void;
   onPrevious: () => void;
+  onTapCover?: () => void;
   onDragDownGrant?: () => void;
   onDragDownMove?: (dy: number) => void;
   onDragDownRelease?: (dy: number, vy: number) => void;
@@ -38,6 +39,7 @@ export const ArtworkCarousel: React.FC<Props> = ({
   showWaveform,
   onNext,
   onPrevious,
+  onTapCover,
   onDragDownGrant,
   onDragDownMove,
   onDragDownRelease,
@@ -341,8 +343,10 @@ export const ArtworkCarousel: React.FC<Props> = ({
           },
         ]}
       >
-        <FullCover track={currentTrack} size={size} radius={COVER_RADIUS} />
-        {showWaveform && <WaveOverlay bars={bars} size={size} radius={COVER_RADIUS} />}
+        <Pressable onPress={onTapCover} disabled={!onTapCover} style={{ width: size, height: size }}>
+          <FullCover track={currentTrack} size={size} radius={COVER_RADIUS} />
+          {showWaveform && <WaveOverlay bars={bars} size={size} radius={COVER_RADIUS} />}
+        </Pressable>
       </Animated.View>
     </Animated.View>
   );

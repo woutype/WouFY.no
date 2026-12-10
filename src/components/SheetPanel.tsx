@@ -16,7 +16,16 @@ import * as Haptics from 'expo-haptics';
 import { colors, type } from '../theme';
 import { PressableScale } from './ui';
 
-export type SheetMode = 'queue' | 'lyrics' | 'stats';
+export type SheetMode = 'tracks' | 'queue' | 'lyrics' | 'stats';
+
+const MODES: readonly SheetMode[] = ['tracks', 'queue', 'lyrics', 'stats'];
+
+const TAB_LABELS: Record<SheetMode, string> = {
+  tracks: 'Треки',
+  queue: 'Очередь',
+  lyrics: 'Текст',
+  stats: 'Топ 10',
+};
 
 interface Props {
   mode: SheetMode;
@@ -27,12 +36,12 @@ interface Props {
   topInset: number;
   width?: number;
   scrollEnabled?: boolean;
-  children: [React.ReactNode, React.ReactNode, React.ReactNode] | React.ReactNode[];
+  children: React.ReactNode[];
 }
 
 const clamp = (v: number, lo: number, hi: number) => Math.min(hi, Math.max(lo, v));
 
-/** Каркас вторичных экранов: горизонтальный пейджер между Очередью, Текстом и Топом */
+/** Каркас вторичных экранов: горизонтальный пейджер между Треками, Очередью, Текстом и Топом */
 export const SheetPanel: React.FC<Props> = ({
   mode,
   onModeChange,
@@ -48,13 +57,14 @@ export const SheetPanel: React.FC<Props> = ({
   const lastVal = useRef(0);
   const [layouts, setLayouts] = useState<{ [k in SheetMode]?: { x: number; width: number } }>({});
   const scrollRef = useRef<ScrollView>(null);
-  const initialOffset = mode === 'queue' ? 0 : mode === 'lyrics' ? screenWidth : screenWidth * 2;
+  const modeIndex = (m: SheetMode) => Math.max(0, MODES.indexOf(m));
+  const initialOffset = modeIndex(mode) * screenWidth;
   const scrollX = useRef(new Animated.Value(initialOffset)).current;
   const isProgrammatic = useRef(false);
 
-  // Синхронизация скролла при внешнем изменении mode (нажатие на таб или кнопка из плеера)
+  // Синхронизация скролла при внешнем изменении mode
   useEffect(() => {
-    const targetX = mode === 'queue' ? 0 : mode === 'lyrics' ? screenWidth : screenWidth * 2;
+    const targetX = modeIndex(mode) * screenWidth;
     isProgrammatic.current = true;
     (scrollRef.current as any)?.scrollTo({ x: targetX, animated: true });
     const timer = setTimeout(() => {
@@ -106,50 +116,42 @@ export const SheetPanel: React.FC<Props> = ({
   };
 
   const onMomentumScrollEnd = (e: NativeSyntheticEvent<NativeScrollEvent>) => {
-    const page = Math.round(e.nativeEvent.contentOffset.x / screenWidth);
-    const newMode: SheetMode = page === 0 ? 'queue' : page === 1 ? 'lyrics' : 'stats';
+    const page = clamp(Math.round(e.nativeEvent.contentOffset.x / screenWidth), 0, MODES.length - 1);
+    const newMode = MODES[page];
     if (newMode !== mode) {
       Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light);
       onModeChange(newMode);
     }
   };
 
-  const qX = layouts.queue?.x ?? 0;
-  const qW = layouts.queue?.width ?? 96;
-  const lX = layouts.lyrics?.x ?? 116;
-  const lW = layouts.lyrics?.width ?? 72;
-  const sX = layouts.stats?.x ?? 200;
-  const sW = layouts.stats?.width ?? 68;
+  const tX = layouts.tracks?.x ?? 0;
+  const tW = layouts.tracks?.width ?? 64;
+  const qX = layouts.queue?.x ?? 78;
+  const qW = layouts.queue?.width ?? 82;
+  const lX = layouts.lyrics?.x ?? 174;
+  const lW = layouts.lyrics?.width ?? 58;
+  const sX = layouts.stats?.x ?? 246;
+  const sW = layouts.stats?.width ?? 66;
 
-  // Подчёркивание плавно следует за пальцем в реальном времени при свайпе
   const lineLeft = scrollX.interpolate({
-    inputRange: [0, screenWidth, screenWidth * 2],
-    outputRange: [qX, lX, sX],
+    inputRange: [0, screenWidth, screenWidth * 2, screenWidth * 3],
+    outputRange: [tX, qX, lX, sX],
     extrapolate: 'clamp',
   });
   const lineWidth = scrollX.interpolate({
-    inputRange: [0, screenWidth, screenWidth * 2],
-    outputRange: [qW, lW, sW],
+    inputRange: [0, screenWidth, screenWidth * 2, screenWidth * 3],
+    outputRange: [tW, qW, lW, sW],
     extrapolate: 'clamp',
   });
 
   const childrenArray = React.Children.toArray(children);
-  const queueChild = childrenArray[0];
-  const lyricsChild = childrenArray[1];
-  const statsChild = childrenArray[2];
-
-  const TAB_LABELS: Record<SheetMode, string> = {
-    queue: 'Очередь',
-    lyrics: 'Текст',
-    stats: 'Топ 10',
-  };
 
   return (
     <View style={{ flex: 1, paddingTop: topInset }}>
       <View style={styles.header} {...panGesture.panHandlers}>
         <View style={styles.grabber} />
         <View style={styles.tabs}>
-          {(['queue', 'lyrics', 'stats'] as const).map((m) => {
+          {MODES.map((m) => {
             const on = m === mode;
             return (
               <PressableScale
@@ -170,7 +172,6 @@ export const SheetPanel: React.FC<Props> = ({
               </PressableScale>
             );
           })}
-          {/* Единое плавно скользящее подчёркивание за свайпом */}
           <Animated.View style={[styles.slidingUnderline, { left: lineLeft, width: lineWidth }]} />
         </View>
         <PressableScale onPress={() => onSettle(1)} hitSlop={12}>
@@ -180,7 +181,6 @@ export const SheetPanel: React.FC<Props> = ({
         </PressableScale>
       </View>
 
-      {/* Горизонтальный пейджер между вкладками Очередь, Текст и Топ 10 */}
       <Animated.ScrollView
         ref={scrollRef as any}
         horizontal
@@ -198,26 +198,22 @@ export const SheetPanel: React.FC<Props> = ({
         contentOffset={{ x: initialOffset, y: 0 }}
         style={{ flex: 1 }}
       >
-        <View style={{ width: screenWidth, flex: 1 }}>
-          {queueChild}
-        </View>
-        <View style={{ width: screenWidth, flex: 1 }}>
-          {lyricsChild}
-        </View>
-        <View style={{ width: screenWidth, flex: 1 }}>
-          {statsChild}
-        </View>
+        {childrenArray.map((child, idx) => (
+          <View key={idx} style={{ width: screenWidth, flex: 1 }}>
+            {child}
+          </View>
+        ))}
       </Animated.ScrollView>
     </View>
   );
 };
 
 const styles = StyleSheet.create({
-  header: { flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', paddingHorizontal: 20, paddingTop: 4, paddingBottom: 8 },
+  header: { flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', paddingHorizontal: 16, paddingTop: 4, paddingBottom: 8 },
   grabber: { position: 'absolute', top: 0, left: '50%', marginLeft: -19, width: 38, height: 5, borderRadius: 3, backgroundColor: 'rgba(255,255,255,0.22)' },
-  tabs: { flexDirection: 'row', gap: 18, flex: 1, paddingTop: 10, position: 'relative' },
+  tabs: { flexDirection: 'row', gap: 13, flex: 1, paddingTop: 10, position: 'relative' },
   tab: { paddingVertical: 6, alignItems: 'center' },
-  tabText: { ...type.largeTitle, fontSize: 26, color: colors.text },
+  tabText: { ...type.largeTitle, fontSize: 20, color: colors.text },
   slidingUnderline: {
     position: 'absolute',
     bottom: 2,
@@ -225,5 +221,5 @@ const styles = StyleSheet.create({
     borderRadius: 2,
     backgroundColor: colors.text,
   },
-  close: { width: 40, height: 40, borderRadius: 20, backgroundColor: colors.glassStrong, alignItems: 'center', justifyContent: 'center' },
+  close: { width: 38, height: 38, borderRadius: 19, backgroundColor: colors.glassStrong, alignItems: 'center', justifyContent: 'center', marginLeft: 6 },
 });

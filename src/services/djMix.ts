@@ -103,11 +103,15 @@ export function planMix(a: TrackTempo, b: TrackTempo, tempoEnabled: boolean): Mi
 const mod = (v: number, n: number) => ((v % n) + n) % n;
 const clamp = (v: number, lo: number, hi: number) => Math.min(hi, Math.max(lo, v));
 
-/** Скорости воспроизведения A и B в момент прогресса q (0…1) */
-export function ratesAt(plan: MixPlan, q: number): { rateA: number; rateB: number } {
+/** Скорости воспроизведения A и B в момент прогресса q (0…1).
+ * В обычной склейке темп плавно идёт от bpmA к targetBpm на всём протяжении.
+ * В мэшапе (mashup=true): 0…65% оба трека держат стабильный темп трека A (голос A звучит натурально,
+ * бит B жёстко сидит в темпе A), а на 65…96% оба синхронно выводятся к родному темпу B. */
+export function ratesAt(plan: MixPlan, q: number, mashup = false): { rateA: number; rateB: number } {
   if (!plan.tempo) return { rateA: 1, rateB: 1 };
   const p = clamp(q, 0, 1);
-  const mixBpm = plan.bpmA + (plan.targetBpm - plan.bpmA) * p;
+  const ramp = mashup ? smoothstep((p - 0.65) / 0.31) : p;
+  const mixBpm = plan.bpmA + (plan.targetBpm - plan.bpmA) * ramp;
   return {
     rateA: clamp(mixBpm / plan.bpmA, 0.5, 2),
     rateB: clamp(mixBpm / plan.targetBpm, 0.5, 2),

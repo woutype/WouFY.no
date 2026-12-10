@@ -16,6 +16,14 @@
       "tintColor": "1ED760",
       "versions": [
         {
+          "version": "1.4.0",
+          "date": "2026-12-10",
+          "downloadURL": "https://github.com/woutype/WouFY.no/releases/download/v1.4.0/woufy.ipa",
+          "apkDownloadURL": "https://github.com/woutype/WouFY.no/releases/download/v1.4.0/woufy.apk",
+          "localizedDescription": "3D-переворот обложки на 180° по оси X в Очередь прямо на плеере, 4 вкладки (Треки · Очередь · Текст · Топ 10) с FIFO-добавлением «Играть следующим» (1→2→3) и свайпом в очереди, Dynamic Island .longFormAudio, тактильный отклик без отставания (+28 мс по сетке битов), улучшенный BPM-захват в мэшап-склейке (стабильный темп A 0–65% → плавный переход на темп B 65–96%) и аватары артистов через Genius API с локальным кэшем",
+          "size": 12610000
+        },
+        {
           "version": "1.3.9",
           "date": "2026-12-10",
           "downloadURL": "https://github.com/woutype/WouFY.no/releases/download/v1.3.9/woufy.ipa",

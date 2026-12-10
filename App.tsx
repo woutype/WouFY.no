@@ -24,6 +24,7 @@ import { colors } from './src/theme';
 import { AmbientBackground } from './src/components/ui';
 import { NowPlayingCard } from './src/components/NowPlayingCard';
 import { QueueView } from './src/components/QueueView';
+import { UpcomingQueueView } from './src/components/UpcomingQueueView';
 import { LyricsView } from './src/components/LyricsView';
 import { SheetMode, SheetPanel } from './src/components/SheetPanel';
 import { StatsView } from './src/components/StatsView';
@@ -43,7 +44,7 @@ function Root() {
 
   const [ready, setReady] = useState(false);
   const [libCount, setLibCount] = useState(0);
-  const [sheet, setSheet] = useState<SheetMode>('queue');
+  const [sheet, setSheet] = useState<SheetMode>('tracks');
   const [scrollToCurrentTrigger, setScrollToCurrentTrigger] = useState(0);
   const [expanded, setExpanded] = useState(true);
   const [search, setSearch] = useState('');
@@ -291,7 +292,7 @@ function Root() {
   const settle = useCallback(
     (target: 0 | 1) => {
       setExpanded(target === 1);
-      if (target === 0 && sheet === 'queue') {
+      if (target === 0 && sheet === 'tracks') {
         setScrollToCurrentTrigger((v) => v + 1);
       }
       Animated.spring(progress, {
@@ -321,13 +322,21 @@ function Root() {
   const openSheet = useCallback(
     (mode: SheetMode) => {
       setSheet(mode);
-      if (mode === 'queue') {
+      if (mode === 'tracks') {
         setScrollToCurrentTrigger((v) => v + 1);
       }
       settle(0);
     },
     [settle]
   );
+
+  const handleClearFilter = useCallback(() => {
+    setSearch('');
+    setSearchLyrics(false);
+    setOnlyWithLyrics(false);
+    setOnlyWithArtwork(false);
+    engine.clearQueueFilter();
+  }, [engine]);
 
   const onArtistPress = useCallback(
     (artist: string) => {
@@ -341,7 +350,7 @@ function Root() {
               text: p,
               onPress: () => {
                 setSearch(p);
-                openSheet('queue');
+                openSheet('tracks');
               },
             })),
             { text: 'Отмена', style: 'cancel' as const },
@@ -349,7 +358,7 @@ function Root() {
         );
       } else {
         setSearch(artist);
-        openSheet('queue');
+        openSheet('tracks');
       }
     },
     [openSheet]
@@ -570,6 +579,7 @@ function Root() {
             onPlay={(i, track) => (track ? engine.playTrack(track) : engine.playIndex(i))}
             onPlayTrackWithSeek={(track, seekTime) => engine.playTrack(track, seekTime)}
             onMove={(a, b) => engine.moveQueueItem(a, b)}
+            onEnqueueNext={(t) => engine.enqueueNextTrack(t.id)}
             onRefresh={async () => {
               await rescan();
             }}
@@ -577,6 +587,20 @@ function Root() {
             bottomPad={bottomPad}
             scrollToCurrentTrigger={scrollToCurrentTrigger}
             onGestureActiveChange={(active) => setSheetScrollEnabled(!active)}
+          />
+          <UpcomingQueueView
+            queue={state.queue}
+            currentIndex={state.index}
+            isPlaying={state.isPlaying}
+            shuffle={state.shuffle}
+            repeat={state.repeat}
+            upNextCount={state.upNextCount}
+            activeFilterLabel={state.activeFilterLabel}
+            onSelectTrack={(qi) => engine.playIndex(qi)}
+            onEnqueueNext={(t) => engine.enqueueNextTrack(t.id)}
+            onClearFilter={handleClearFilter}
+            onGestureActiveChange={(active) => setSheetScrollEnabled(!active)}
+            bottomPad={bottomPad}
           />
           <LyricsView
             engine={engine}
@@ -611,6 +635,7 @@ function Root() {
         onEditBpm={editBpm}
         onEditTags={() => setShowTagEditor(true)}
         onShareTrack={handleShareTrack}
+        onClearFilter={handleClearFilter}
         bpm={bpm}
         bpmSource={bpmSource}
         hasUpdate={Boolean(updateInfo?.hasUpdate)}
