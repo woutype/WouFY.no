@@ -16,6 +16,14 @@
       "tintColor": "1ED760",
       "versions": [
         {
+          "version": "1.4.5",
+          "date": "2026-12-11",
+          "downloadURL": "https://github.com/woutype/WouFY.no/releases/download/v1.4.5/woufy.ipa",
+          "apkDownloadURL": "https://github.com/woutype/WouFY.no/releases/download/v1.4.5/woufy.apk",
+          "localizedDescription": "Приоритетная цепочка загрузки аватаров артистов: 1. Deezer API (1000×1000), 2. Apple Music (iTunes + og:image / AMCArtistImages 1000×1000 с параллельным поиском), 3. Spotify Web API, 4. Fanart.tv / TheAudioDB (исправлен ключ API), 5. Genius fallback",
+          "size": 12620000
+        },
+        {
           "version": "1.4.4",
           "date": "2026-12-10",
           "downloadURL": "https://github.com/woutype/WouFY.no/releases/download/v1.4.4/woufy.ipa",
