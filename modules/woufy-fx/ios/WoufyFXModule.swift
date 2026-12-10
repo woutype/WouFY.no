@@ -83,6 +83,9 @@ final class DocumentExportHandler: NSObject, UIDocumentPickerDelegate, UIAdaptiv
 
 internal func parseLocalFileURL(_ uri: String) -> URL {
   let clean = uri.hasPrefix("file://") ? String(uri.dropFirst(7)) : uri
+  if FileManager.default.fileExists(atPath: clean) {
+    return URL(fileURLWithPath: clean)
+  }
   let decoded = clean.removingPercentEncoding ?? clean
   return URL(fileURLWithPath: decoded)
 }
@@ -95,7 +98,16 @@ public class WoufyFXModule: Module {
   private let haptics = HapticsEngine()
   private var remoteTokens: [(MPRemoteCommand, Any)] = []
   private var interruptionObserver: NSObjectProtocol?
+  private var routeChangeObserver: NSObjectProtocol?
   private var directoryWatcher: DirectoryWatcher?
+
+  // Состояние Now Playing (читается и пишется строго на главной очереди)
+  private var nowPlayingGeneration: Int = 0
+  private var nowPlayingRate: Double = 0.0
+  private var nowPlayingLastNonZeroRate: Double = 1.0
+  private var nowPlayingPosition: Double = 0.0
+  private var nowPlayingPositionUpdatedAt: CFTimeInterval = 0
+  private var nowPlayingDuration: Double = 0.0
 
   private func getPlayer(_ id: String) -> FXPlayer? {
     playersLock.lock()
@@ -194,6 +206,10 @@ public class WoufyFXModule: Module {
       self.getPlayer(id)?.setTempoProcessing(on)
     }
 
+    Function("setDjEq") { (id: String, low: Double, mid: Double, high: Double) -> Void in
+      self.getPlayer(id)?.setDjEq(low: low, mid: mid, high: high)
+    }
+
     Function("setSampling") { (id: String, on: Bool) -> Void in
       self.getPlayer(id)?.setSampling(on)
     }
@@ -255,32 +271,30 @@ public class WoufyFXModule: Module {
     }.runOnQueue(DispatchQueue.main)
 
     Function("setNowPlaying") { (title: String, artist: String, album: String, artworkPath: String?, duration: Double) -> Void in
-      DispatchQueue.global(qos: .userInitiated).async {
-        var info: [String: Any] = [
-          MPMediaItemPropertyTitle: title,
-          MPMediaItemPropertyArtist: artist,
-          MPMediaItemPropertyAlbumTitle: album,
-          MPMediaItemPropertyPlaybackDuration: duration,
-          MPNowPlayingInfoPropertyElapsedPlaybackTime: 0.0,
-          MPNowPlayingInfoPropertyPlaybackRate: 1.0,
-          MPNowPlayingInfoPropertyMediaType: MPNowPlayingInfoMediaType.audio.rawValue,
-          MPNowPlayingInfoPropertyIsLiveStream: false,
-        ]
-        if let path = artworkPath {
-          let clean = path.hasPrefix("file://") ? String(path.dropFirst(7)) : path
-          let decoded = clean.removingPercentEncoding ?? clean
-          if let img = UIImage(contentsOfFile: decoded) {
-            info[MPMediaItemPropertyArtwork] = MPMediaItemArtwork(boundsSize: img.size) { _ in img }
-          }
+      DispatchQueue.main.async {
+        self.nowPlayingGeneration += 1
+        let gen = self.nowPlayingGeneration
+        self.nowPlayingDuration = max(0, duration)
+        self.installRemote()
+        self.enforceLockScreenCommands()
+
+        guard let path = artworkPath, !path.isEmpty else {
+          self.applyNowPlayingInfo(gen: gen, title: title, artist: artist, album: album, artwork: nil)
+          return
         }
-        DispatchQueue.main.async {
-          self.installRemote()
-          self.enforceLockScreenCommands()
-          let center = MPNowPlayingInfoCenter.default()
-          center.nowPlayingInfo = info
-          // Явно сообщаем системе состояние воспроизведения (свой AVAudioEngine делает это не так, как AVPlayer),
-          // чтобы iOS однозначно связала Now Playing / Dynamic Island с этим приложением
-          center.playbackState = .playing
+
+        // Обновляем метаданные сразу (сохраняя предыдущую обложку на время загрузки новой),
+        // чтобы updateNowPlaying всегда имел актуальный словарь и не ждал диск
+        let existingArt = MPNowPlayingInfoCenter.default().nowPlayingInfo?[MPMediaItemPropertyArtwork] as? MPMediaItemArtwork
+        self.applyNowPlayingInfo(gen: gen, title: title, artist: artist, album: album, artwork: existingArt)
+
+        DispatchQueue.global(qos: .userInitiated).async {
+          let fileURL = parseLocalFileURL(path)
+          let img = UIImage(contentsOfFile: fileURL.path)
+          DispatchQueue.main.async {
+            let art = img.map { image in MPMediaItemArtwork(boundsSize: image.size) { _ in image } }
+            self.applyNowPlayingInfo(gen: gen, title: title, artist: artist, album: album, artwork: art)
+          }
         }
       }
     }
@@ -288,17 +302,17 @@ public class WoufyFXModule: Module {
     Function("updateNowPlaying") { (position: Double, rate: Double) -> Void in
       DispatchQueue.main.async {
         self.enforceLockScreenCommands()
-        let center = MPNowPlayingInfoCenter.default()
-        guard var info = center.nowPlayingInfo else { return }
-        info[MPNowPlayingInfoPropertyElapsedPlaybackTime] = position
-        info[MPNowPlayingInfoPropertyPlaybackRate] = rate
-        center.nowPlayingInfo = info
-        center.playbackState = rate > 0 ? .playing : .paused
+        self.applyNowPlayingPlaybackState(position: position, rate: rate)
       }
     }
 
     Function("clearNowPlaying") { () -> Void in
       DispatchQueue.main.async {
+        self.nowPlayingGeneration += 1
+        self.nowPlayingRate = 0.0
+        self.nowPlayingPosition = 0.0
+        self.nowPlayingPositionUpdatedAt = 0
+        self.nowPlayingDuration = 0.0
         let center = MPNowPlayingInfoCenter.default()
         center.nowPlayingInfo = nil
         center.playbackState = .stopped
@@ -521,12 +535,101 @@ public class WoufyFXModule: Module {
     c.changePlaybackPositionCommand.isEnabled = true
   }
 
+  private func applyNowPlayingInfo(gen: Int, title: String, artist: String, album: String, artwork: MPMediaItemArtwork?) {
+    guard gen == nowPlayingGeneration else { return }
+    let pos = estimatedNowPlayingPosition()
+    let rate = nowPlayingRate
+    var info: [String: Any] = [
+      MPMediaItemPropertyTitle: title,
+      MPMediaItemPropertyArtist: artist,
+      MPMediaItemPropertyAlbumTitle: album,
+      MPMediaItemPropertyPlaybackDuration: nowPlayingDuration,
+      MPNowPlayingInfoPropertyElapsedPlaybackTime: pos,
+      MPNowPlayingInfoPropertyPlaybackRate: rate,
+      MPNowPlayingInfoPropertyDefaultPlaybackRate: 1.0,
+      MPNowPlayingInfoPropertyMediaType: MPNowPlayingInfoMediaType.audio.rawValue,
+      MPNowPlayingInfoPropertyIsLiveStream: false,
+    ]
+    if let artwork = artwork {
+      info[MPMediaItemPropertyArtwork] = artwork
+    }
+    let center = MPNowPlayingInfoCenter.default()
+    center.nowPlayingInfo = info
+    center.playbackState = rate > 0 ? .playing : .paused
+  }
+
+  private func estimatedNowPlayingPosition() -> Double {
+    var pos = nowPlayingPosition
+    if nowPlayingRate > 0 && nowPlayingPositionUpdatedAt > 0 {
+      pos += max(0, CACurrentMediaTime() - nowPlayingPositionUpdatedAt) * nowPlayingRate
+    }
+    if nowPlayingDuration > 0 {
+      pos = min(nowPlayingDuration, pos)
+    }
+    return max(0, pos)
+  }
+
+  private func applyNowPlayingPlaybackState(position: Double, rate: Double) {
+    let clampedPos = nowPlayingDuration > 0 ? max(0, min(nowPlayingDuration, position)) : max(0, position)
+    let safeRate = max(0, rate)
+    nowPlayingPosition = clampedPos
+    nowPlayingPositionUpdatedAt = CACurrentMediaTime()
+    nowPlayingRate = safeRate
+    if safeRate > 0 {
+      nowPlayingLastNonZeroRate = safeRate
+    }
+
+    let center = MPNowPlayingInfoCenter.default()
+    if var info = center.nowPlayingInfo {
+      info[MPNowPlayingInfoPropertyElapsedPlaybackTime] = clampedPos
+      info[MPNowPlayingInfoPropertyPlaybackRate] = safeRate
+      info[MPNowPlayingInfoPropertyDefaultPlaybackRate] = 1.0
+      center.nowPlayingInfo = info
+    }
+    center.playbackState = safeRate > 0 ? .playing : .paused
+  }
+
   private func installRemote() {
     enforceLockScreenCommands()
     if !remoteTokens.isEmpty { return }
     let c = MPRemoteCommandCenter.shared()
 
-    func add(_ cmd: MPRemoteCommand, _ name: String) {
+    c.playCommand.removeTarget(nil)
+    c.playCommand.isEnabled = true
+    let playToken = c.playCommand.addTarget { [weak self] _ in
+      guard let self = self else { return .commandFailed }
+      let pos = self.estimatedNowPlayingPosition()
+      let rate = self.nowPlayingLastNonZeroRate > 0 ? self.nowPlayingLastNonZeroRate : 1.0
+      self.applyNowPlayingPlaybackState(position: pos, rate: rate)
+      self.sendEvent("onRemote", ["command": "play"])
+      return .success
+    }
+    remoteTokens.append((c.playCommand, playToken))
+
+    c.pauseCommand.removeTarget(nil)
+    c.pauseCommand.isEnabled = true
+    let pauseToken = c.pauseCommand.addTarget { [weak self] _ in
+      guard let self = self else { return .commandFailed }
+      let pos = self.estimatedNowPlayingPosition()
+      self.applyNowPlayingPlaybackState(position: pos, rate: 0.0)
+      self.sendEvent("onRemote", ["command": "pause"])
+      return .success
+    }
+    remoteTokens.append((c.pauseCommand, pauseToken))
+
+    c.togglePlayPauseCommand.removeTarget(nil)
+    c.togglePlayPauseCommand.isEnabled = true
+    let toggleToken = c.togglePlayPauseCommand.addTarget { [weak self] _ in
+      guard let self = self else { return .commandFailed }
+      let pos = self.estimatedNowPlayingPosition()
+      let nextRate = self.nowPlayingRate > 0 ? 0.0 : (self.nowPlayingLastNonZeroRate > 0 ? self.nowPlayingLastNonZeroRate : 1.0)
+      self.applyNowPlayingPlaybackState(position: pos, rate: nextRate)
+      self.sendEvent("onRemote", ["command": "toggle"])
+      return .success
+    }
+    remoteTokens.append((c.togglePlayPauseCommand, toggleToken))
+
+    func addTrackCmd(_ cmd: MPRemoteCommand, _ name: String) {
       cmd.removeTarget(nil)
       cmd.isEnabled = true
       let token = cmd.addTarget { [weak self] _ in
@@ -535,19 +638,18 @@ public class WoufyFXModule: Module {
       }
       remoteTokens.append((cmd, token))
     }
-    add(c.playCommand, "play")
-    add(c.pauseCommand, "pause")
-    add(c.togglePlayPauseCommand, "toggle")
-    add(c.nextTrackCommand, "next")
-    add(c.previousTrackCommand, "previous")
+    addTrackCmd(c.nextTrackCommand, "next")
+    addTrackCmd(c.previousTrackCommand, "previous")
 
+    c.changePlaybackPositionCommand.removeTarget(nil)
     c.changePlaybackPositionCommand.isEnabled = true
     let seekToken = c.changePlaybackPositionCommand.addTarget { [weak self] event in
-      if let e = event as? MPChangePlaybackPositionCommandEvent {
-        self?.sendEvent("onRemote", ["command": "seek", "position": e.positionTime])
-        return .success
+      guard let self = self, let e = event as? MPChangePlaybackPositionCommandEvent else {
+        return .commandFailed
       }
-      return .commandFailed
+      self.applyNowPlayingPlaybackState(position: e.positionTime, rate: self.nowPlayingRate)
+      self.sendEvent("onRemote", ["command": "seek", "position": e.positionTime])
+      return .success
     }
     remoteTokens.append((c.changePlaybackPositionCommand, seekToken))
 
@@ -559,17 +661,36 @@ public class WoufyFXModule: Module {
       queue: .main
     ) { [weak self] note in
       guard
+        let self = self,
         let raw = note.userInfo?[AVAudioSessionInterruptionTypeKey] as? UInt,
         let type = AVAudioSession.InterruptionType(rawValue: raw)
       else { return }
       if type == .began {
-        self?.sendEvent("onRemote", ["command": "pause"])
+        self.applyNowPlayingPlaybackState(position: self.estimatedNowPlayingPosition(), rate: 0.0)
+        self.sendEvent("onRemote", ["command": "interruption_pause"])
       } else if type == .ended {
         let optRaw = note.userInfo?[AVAudioSessionInterruptionOptionKey] as? UInt ?? 0
         if AVAudioSession.InterruptionOptions(rawValue: optRaw).contains(.shouldResume) {
-          self?.sendEvent("onRemote", ["command": "play"])
+          let rate = self.nowPlayingLastNonZeroRate > 0 ? self.nowPlayingLastNonZeroRate : 1.0
+          self.applyNowPlayingPlaybackState(position: self.estimatedNowPlayingPosition(), rate: rate)
+          self.sendEvent("onRemote", ["command": "interruption_play"])
         }
       }
+    }
+
+    routeChangeObserver = NotificationCenter.default.addObserver(
+      forName: AVAudioSession.routeChangeNotification,
+      object: nil,
+      queue: .main
+    ) { [weak self] note in
+      guard
+        let self = self,
+        let raw = note.userInfo?[AVAudioSessionRouteChangeReasonKey] as? UInt,
+        let reason = AVAudioSession.RouteChangeReason(rawValue: raw),
+        reason == .oldDeviceUnavailable
+      else { return }
+      self.applyNowPlayingPlaybackState(position: self.estimatedNowPlayingPosition(), rate: 0.0)
+      self.sendEvent("onRemote", ["command": "pause"])
     }
   }
 
@@ -579,6 +700,10 @@ public class WoufyFXModule: Module {
     if let o = interruptionObserver {
       NotificationCenter.default.removeObserver(o)
       interruptionObserver = nil
+    }
+    if let o = routeChangeObserver {
+      NotificationCenter.default.removeObserver(o)
+      routeChangeObserver = nil
     }
   }
 }

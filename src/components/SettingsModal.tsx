@@ -360,19 +360,63 @@ export const SettingsModal: React.FC<Props> = ({
             {settings.crossfadeEnabled && (
               <Glass radius={26} style={{ marginTop: 6 }}>
                 <View style={{ padding: 16 }}>
-                  <LiveSlider
-                    label="Длительность перехода"
-                    value={settings.crossfadeDuration}
-                    min={1}
-                    max={15}
-                    step={1}
-                    format={(v) => `${Math.round(v)} сек`}
-                    onChange={(v) => v !== settings.crossfadeDuration && onUpdateSettings({ ...settings, crossfadeDuration: Math.round(v) })}
+                  {!settings.mashupEnabled && (
+                    <>
+                      <LiveSlider
+                        label="Длительность перехода"
+                        value={settings.crossfadeDuration}
+                        min={1}
+                        max={15}
+                        step={1}
+                        format={(v) => `${Math.round(v)} сек`}
+                        onChange={(v) =>
+                          v !== settings.crossfadeDuration &&
+                          onUpdateSettings({ ...settings, crossfadeDuration: Math.round(v) })
+                        }
+                      />
+                      <View style={styles.sliderHead}>
+                        <Text style={styles.scale}>1 сек</Text>
+                        <Text style={styles.scale}>15 сек</Text>
+                      </View>
+                    </>
+                  )}
+                  <ToggleRow
+                    sub={!settings.mashupEnabled}
+                    title="Мэшап-склейка"
+                    desc="Первые 20% — смена бита, середина — голос первого трека поверх бита второго, последние 20% — переход голоса"
+                    value={Boolean(settings.mashupEnabled)}
+                    onChange={(v) => setDj({ mashupEnabled: v })}
                   />
-                  <View style={styles.sliderHead}>
-                    <Text style={styles.scale}>1 сек</Text>
-                    <Text style={styles.scale}>15 сек</Text>
-                  </View>
+                  {settings.mashupEnabled && (
+                    <View style={{ marginTop: 12 }}>
+                      <LiveSlider
+                        label="Длительность мэшапа"
+                        value={Math.min(60, Math.max(10, Math.round(settings.mashupDuration ?? 30)))}
+                        min={10}
+                        max={60}
+                        step={1}
+                        format={(v) => `${Math.round(v)} сек`}
+                        onChange={(v) => {
+                          const next = Math.min(60, Math.max(10, Math.round(v)));
+                          if (next !== settings.mashupDuration) {
+                            onUpdateSettings({ ...settings, mashupDuration: next });
+                          }
+                        }}
+                      />
+                      <View style={styles.sliderHead}>
+                        <Text style={styles.scale}>10 сек</Text>
+                        <Text style={styles.scale}>
+                          {(() => {
+                            const total = Math.min(60, Math.max(10, Math.round(settings.mashupDuration ?? 30)));
+                            const edge = Math.round(total * 0.2);
+                            const mid = total - edge * 2;
+                            return `Бит ${edge}с · Мэшап ${mid}с · Голос ${edge}с`;
+                          })()}
+                        </Text>
+                        <Text style={styles.scale}>60 сек</Text>
+                      </View>
+                    </View>
+                  )}
                   <ToggleRow
                     sub
                     title="Подгон темпа (BPM)"
@@ -380,22 +424,33 @@ export const SettingsModal: React.FC<Props> = ({
                     value={settings.bpmTransitionEnabled}
                     onChange={(v) => setDj({ bpmTransitionEnabled: v })}
                   />
-                  <ToggleRow
-                    sub
-                    title="Плавная громкость"
-                    desc="Включено — мягкая S-кривая, выключено — линейный переход"
-                    value={settings.fadeVolumeEnabled}
-                    onChange={(v) => setDj({ fadeVolumeEnabled: v })}
-                  />
+                  {!settings.mashupEnabled && (
+                    <ToggleRow
+                      sub
+                      title="Плавная громкость"
+                      desc="Включено — мягкая S-кривая, выключено — линейный переход"
+                      value={settings.fadeVolumeEnabled}
+                      onChange={(v) => setDj({ fadeVolumeEnabled: v })}
+                    />
+                  )}
                 </View>
               </Glass>
             )}
 
             <View style={styles.presets}>
-              {[3, 5, 10].map((d) => {
-                const on = settings.crossfadeEnabled && settings.crossfadeDuration === d;
+              {(settings.mashupEnabled ? [20, 40, 60] : [3, 5, 10]).map((d) => {
+                const on = settings.crossfadeEnabled &&
+                  (settings.mashupEnabled ? (settings.mashupDuration ?? 30) === d : settings.crossfadeDuration === d);
                 return (
-                  <PressableScale key={d} style={{ flex: 1 }} onPress={() => setDj({ crossfadeEnabled: true, crossfadeDuration: d })}>
+                  <PressableScale
+                    key={d}
+                    style={{ flex: 1 }}
+                    onPress={() =>
+                      settings.mashupEnabled
+                        ? setDj({ crossfadeEnabled: true, mashupEnabled: true, mashupDuration: d })
+                        : setDj({ crossfadeEnabled: true, crossfadeDuration: d })
+                    }
+                  >
                     <View style={[styles.pill, on && styles.pillOn]}>
                       <Text style={[styles.pillText, on && { color: colors.onAccent }]}>{d} сек</Text>
                     </View>
@@ -510,7 +565,7 @@ export const SettingsModal: React.FC<Props> = ({
             <Text style={[styles.section, { marginTop: 24, marginBottom: 10 }]}>Сеть и офлайн</Text>
             <ToggleRow
               title="Доступ к интернету"
-              desc="Поиск и скачивание треков, обложки, фото артистов и обновления"
+              desc="Обложки, тексты песен, фото артистов и обновления"
               value={network.internetAccessEnabled}
               onChange={(v) => {
                 Haptics.selectionAsync();

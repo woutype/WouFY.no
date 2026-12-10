@@ -7,18 +7,14 @@ final class HapticsEngine {
   private var engine: CHHapticEngine?
   private var channels: [Int: CHHapticAdvancedPatternPlayer] = [:]
   private var started = false
+  private var desiredRunning = false
+  private var lastRestartAttempt: TimeInterval = 0
 
   static var supported: Bool {
     return CHHapticEngine.capabilitiesForHardware().supportsHaptics
   }
 
-  func start() {
-    guard HapticsEngine.supported else { return }
-    lock.lock()
-    if started {
-      lock.unlock()
-      return
-    }
+  private func createAndStartEngineLocked() -> CHHapticEngine? {
     do {
       let e = try CHHapticEngine()
       e.playsHapticsOnly = true
@@ -34,26 +30,61 @@ final class HapticsEngine {
         guard let self = self else { return }
         self.lock.lock()
         self.channels.removeAll()
-        do {
-          try self.engine?.start()
-          self.started = true
-        } catch {
-          self.started = false
+        if self.desiredRunning {
+          do {
+            try self.engine?.start()
+            self.started = true
+          } catch {
+            self.started = false
+          }
         }
         self.lock.unlock()
       }
       try e.start()
       engine = e
       started = true
-      lock.unlock()
+      return e
     } catch {
-      lock.unlock()
       NSLog("[WoufyFX] haptics start failed: \(error)")
+      return nil
     }
+  }
+
+  /// Возвращает работающий CHHapticEngine, автоматически восстанавливая его после фона/прерывания.
+  private func ensureEngineLocked() -> CHHapticEngine? {
+    guard desiredRunning, HapticsEngine.supported else { return nil }
+    if started, let e = engine { return e }
+    let now = ProcessInfo.processInfo.systemUptime
+    if now - lastRestartAttempt < 0.5 { return nil }
+    lastRestartAttempt = now
+    if let e = engine {
+      do {
+        try e.start()
+        started = true
+        return e
+      } catch {
+        engine = nil
+      }
+    }
+    return createAndStartEngineLocked()
+  }
+
+  func start() {
+    guard HapticsEngine.supported else { return }
+    lock.lock()
+    desiredRunning = true
+    if started && engine != nil {
+      lock.unlock()
+      return
+    }
+    lastRestartAttempt = ProcessInfo.processInfo.systemUptime
+    _ = createAndStartEngineLocked()
+    lock.unlock()
   }
 
   func stop() {
     lock.lock()
+    desiredRunning = false
     for (_, r) in channels {
       try? r.stop(atTime: CHHapticTimeImmediate)
     }
@@ -68,7 +99,7 @@ final class HapticsEngine {
   /// Короткий удар. intensity/sharpness: 0…1 (низкая резкость — глубокий «бум», высокая — сухой «щелчок»)
   func transient(intensity: Float, sharpness: Float) {
     lock.lock()
-    guard started, let e = engine else {
+    guard let e = ensureEngineLocked() else {
       lock.unlock()
       return
     }
@@ -87,7 +118,7 @@ final class HapticsEngine {
   /// Сильный «толчок»: удар + короткая плотная вибрация (для самых мощных ударов бочки / дропов)
   func thump(intensity: Float) {
     lock.lock()
-    guard started, let e = engine else {
+    guard let e = ensureEngineLocked() else {
       lock.unlock()
       return
     }
@@ -133,7 +164,7 @@ final class HapticsEngine {
       return
     }
     lock.lock()
-    guard started, let e = engine else {
+    guard let e = ensureEngineLocked() else {
       lock.unlock()
       return
     }

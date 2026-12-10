@@ -178,6 +178,15 @@ export class FxPlayer implements PlayerLike {
     }
   }
 
+  /** 3-полосный DJ-эквалайзер для мэшап-склейки (low/mid/high, дБ) */
+  setDjEq(lowDb: number, midDb: number, highDb: number) {
+    try {
+      WoufyFX?.setDjEq?.(this.id, lowDb, midDb, highDb);
+    } catch {
+      /* старая сборка модуля без этой функции */
+    }
+  }
+
   get volume() {
     return this._volume;
   }

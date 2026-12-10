@@ -40,5 +40,6 @@ export interface PlayerLike {
   setSpatial?(on: boolean): void;
   setPitchCents?(cents: number): void;
   setTempoProcessing?(on: boolean): void;
+  setDjEq?(lowDb: number, midDb: number, highDb: number): void;
   readonly isFx?: boolean;
 }

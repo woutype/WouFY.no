@@ -14,27 +14,25 @@ interface Props {
 export const ArtistAvatar: React.FC<Props> = React.memo(({ artist, tracks, size = 44 }) => {
   const [uri, setUri] = useState<string | null>(() => getCachedArtistAvatar(artist));
   const fadeAnim = useRef(new Animated.Value(uri ? 1 : 0)).current;
+  const loadedRef = useRef(Boolean(uri));
 
   useEffect(() => {
     let active = true;
     const cached = getCachedArtistAvatar(artist);
     if (cached) {
+      loadedRef.current = true;
       setUri(cached);
       fadeAnim.setValue(1);
       return;
     }
 
+    loadedRef.current = false;
     setUri(null);
     fadeAnim.setValue(0);
 
     getArtistAvatar(artist, tracks).then((res) => {
       if (active && res) {
         setUri(res);
-        Animated.timing(fadeAnim, {
-          toValue: 1,
-          duration: 280,
-          useNativeDriver: true,
-        }).start();
       }
     });
 
@@ -42,6 +40,19 @@ export const ArtistAvatar: React.FC<Props> = React.memo(({ artist, tracks, size 
       active = false;
     };
   }, [artist, tracks, fadeAnim]);
+
+  const handleImageLoad = () => {
+    if (loadedRef.current) {
+      fadeAnim.setValue(1);
+      return;
+    }
+    loadedRef.current = true;
+    Animated.timing(fadeAnim, {
+      toValue: 1,
+      duration: 260,
+      useNativeDriver: true,
+    }).start();
+  };
 
   const rad = size / 2;
 
@@ -51,13 +62,18 @@ export const ArtistAvatar: React.FC<Props> = React.memo(({ artist, tracks, size 
       <View style={[StyleSheet.absoluteFill, styles.avatarPlaceholder]}>
         <Ionicons name="person" size={Math.round(size * 0.44)} color={colors.accent} />
       </View>
-      {/* Плавное проявление официального фото поверх плейсхолдера */}
+      {/* Плавное проявление официального фото поверх плейсхолдера после фактической загрузки */}
       {uri ? (
         <Animated.Image
           source={{ uri }}
           style={[StyleSheet.absoluteFill, { opacity: fadeAnim, borderRadius: rad }]}
           resizeMode="cover"
-          onError={() => setUri(null)}
+          onLoad={handleImageLoad}
+          onError={() => {
+            loadedRef.current = false;
+            fadeAnim.setValue(0);
+            setUri(null);
+          }}
         />
       ) : null}
     </View>

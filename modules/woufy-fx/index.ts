@@ -19,6 +19,7 @@ export interface WoufyFXNative {
   setReverb(id: string, amount: number): void;
   setSpatial(id: string, on: boolean): void;
   setTempoProcessing(id: string, on: boolean): void;
+  setDjEq?(id: string, lowDb: number, midDb: number, highDb: number): void;
   setSampling(id: string, on: boolean): void;
   analyzeWindow(uri: string, start: number, len: number): Promise<{ energies: number[]; lows: number[]; sr: number; c: number; duration: number }>;
   recognizeSpeech(uri: string, locale: string): Promise<{ text: string; start: number; dur: number }[]>;

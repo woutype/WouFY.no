@@ -16,6 +16,14 @@
       "tintColor": "1ED760",
       "versions": [
         {
+          "version": "1.3.8",
+          "date": "2026-12-10",
+          "downloadURL": "https://github.com/woutype/WouFY.no/releases/download/v1.3.8/woufy.ipa",
+          "apkDownloadURL": "https://github.com/woutype/WouFY.no/releases/download/v1.3.8/woufy.apk",
+          "localizedDescription": "Исправлена пауза через системный плеер iOS (экран блокировки, виджет, Центр управления, отключение наушников), добавлена DJ мэшап-склейка 10–60с (3-полосный EQ-swap 20/60/20), многооконный высокоточный BPM/фазовый анализатор и жёсткий PLL-захват битов, точная подкачка портретов артистов без обложек треков, убрана кнопка скачивания треков, исправлены баги FXPlayer, HapticsEngine, сканера и ID3",
+          "size": 12580000
+        },
+        {
           "version": "1.3.7",
           "date": "2026-11-29",
           "downloadURL": "https://github.com/woutype/WouFY.no/releases/download/v1.3.7/woufy.ipa",

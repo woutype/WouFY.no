@@ -91,9 +91,9 @@ function decodeUtf8(bytes: Uint8Array, start: number, end: number, stopAtNull = 
     } else if (b >= 0xe0 && b < 0xf0 && i + 2 < end) {
       out += String.fromCharCode(((b & 0x0f) << 12) | ((bytes[i + 1] & 0x3f) << 6) | (bytes[i + 2] & 0x3f));
       i += 3;
-    } else if (b >= 0xf0 && i + 3 < end) {
+    } else if (b >= 0xf0 && b <= 0xf4 && i + 3 < end) {
       const cp = ((b & 0x07) << 18) | ((bytes[i + 1] & 0x3f) << 12) | ((bytes[i + 2] & 0x3f) << 6) | (bytes[i + 3] & 0x3f);
-      out += String.fromCodePoint(cp);
+      if (cp <= 0x10ffff) out += String.fromCodePoint(cp);
       i += 4;
     } else {
       i += 1;
@@ -197,8 +197,8 @@ const V22_MAP: Record<string, string> = {
   PIC: 'APIC',
 };
 
-async function parseID3(fileUri: string, cacheKey: string, coverDir?: string): Promise<AudioMetadata> {
-  const header = await readRange(fileUri, 0, 10);
+async function parseID3(fileUri: string, cacheKey: string, coverDir?: string, baseOffset = 0): Promise<AudioMetadata> {
+  const header = await readRange(fileUri, baseOffset, 10);
   if (header.length < 10) return {};
   if (header[0] !== 0x49 || header[1] !== 0x44 || header[2] !== 0x33) return {};
 
@@ -208,16 +208,17 @@ async function parseID3(fileUri: string, cacheKey: string, coverDir?: string): P
   const tagSize = ((header[6] & 0x7f) << 21) | ((header[7] & 0x7f) << 14) | ((header[8] & 0x7f) << 7) | (header[9] & 0x7f);
   if (tagSize <= 0) return {};
 
-  const data = await readRange(fileUri, 0, tagSize + 10);
+  const data = await readRange(fileUri, baseOffset, tagSize + 10);
   const limit = Math.min(data.length, tagSize + 10);
   let offset = 10;
 
   // Расширенный заголовок (v2.3/2.4)
-  if (version >= 3 && flags & 0x40) {
+  if (version >= 3 && (flags & 0x40) && offset + 4 <= limit) {
     if (version === 4) {
       offset += ((data[offset] & 0x7f) << 21) | ((data[offset + 1] & 0x7f) << 14) | ((data[offset + 2] & 0x7f) << 7) | (data[offset + 3] & 0x7f);
     } else {
-      offset += 4 + ((data[offset] << 24) | (data[offset + 1] << 16) | (data[offset + 2] << 8) | data[offset + 3]);
+      const extSize = ((data[offset] << 24) | (data[offset + 1] << 16) | (data[offset + 2] << 8) | data[offset + 3]) >>> 0;
+      offset += 4 + extSize;
     }
   }
 
@@ -466,6 +467,39 @@ async function parseMp4(fileUri: string, cacheKey: string, coverDir?: string): P
   return meta;
 }
 
+/** Поиск подчанка "id3 " / "ID3 " внутри контейнеров WAV (RIFF, LE) и AIFF (FORM, BE) */
+async function parseRiffOrAiffId3(fileUri: string, cacheKey: string, coverDir?: string): Promise<AudioMetadata> {
+  const head = await readRange(fileUri, 0, 12);
+  if (head.length < 12) return {};
+  const magic = String.fromCharCode(head[0], head[1], head[2], head[3]);
+  const isRiff = magic === 'RIFF';
+  const isForm = magic === 'FORM';
+  if (!isRiff && !isForm) return parseID3(fileUri, cacheKey, coverDir);
+
+  const info = await FileSystem.getInfoAsync(fileUri);
+  const fileSize = info.exists && 'size' in info && typeof info.size === 'number' ? info.size : 0;
+  if (fileSize <= 20) return {};
+
+  let pos = 12;
+  let guard = 0;
+  while (pos + 8 <= fileSize && guard < 128) {
+    guard++;
+    const hdr = await readRange(fileUri, pos, 8);
+    if (hdr.length < 8) break;
+    const id = String.fromCharCode(hdr[0], hdr[1], hdr[2], hdr[3]);
+    const sz = isRiff
+      ? (hdr[4] | (hdr[5] << 8) | (hdr[6] << 16) | (hdr[7] << 24)) >>> 0
+      : ((hdr[4] << 24) | (hdr[5] << 16) | (hdr[6] << 8) | hdr[7]) >>> 0;
+    if (id === 'id3 ' || id === 'ID3 ') {
+      return parseID3(fileUri, cacheKey, coverDir, pos + 8);
+    }
+    const step = 8 + sz + (sz & 1);
+    if (step <= 8) break;
+    pos += step;
+  }
+  return {};
+}
+
 /**
  * Единая точка входа: определяет формат по расширению и читает теги прямо из файла
  * (читается только блок тегов, а не весь трек).
@@ -479,7 +513,7 @@ export async function parseAudioTags(fileUri: string, cacheKey: string, ext: str
       if (m.title || m.artist || m.artworkUri || m.lyrics) return m;
       return await parseID3(fileUri, cacheKey, coverDir); // .aac бывает с ID3 в начале
     }
-    if (ext === 'wav' || ext === 'aiff') return await parseID3(fileUri, cacheKey, coverDir);
+    if (ext === 'wav' || ext === 'aiff') return await parseRiffOrAiffId3(fileUri, cacheKey, coverDir);
   } catch (error) {
     console.warn(`[tags] Could not parse tags for ${fileUri}:`, error);
   }

@@ -54,8 +54,10 @@ function getVM(): NativeVolumeManager | null {
   if (vm) {
     // пробный вызов: если нативной части нет — библиотека бросит ошибку, и мы переходим на внутренний режим
     try {
+      const seq = userSetSeq;
       Promise.resolve(vm.getVolume()).then(
         (res) => {
+          if (seq !== userSetSeq) return;
           const v = typeof res === 'number' ? res : res?.volume;
           if (typeof v === 'number') {
             currentVolume = clamp(v);
@@ -129,6 +131,7 @@ function setupNativeListener() {
 let pending: number | null = null;
 let sendTimer: ReturnType<typeof setTimeout> | null = null;
 let lastSent = 0;
+let userSetSeq = 0;
 const SEND_EVERY_MS = 40;
 
 function flushToNative() {
@@ -156,10 +159,13 @@ export const volumeService = {
   async getVolume(): Promise<number> {
     const VM = getVM();
     if (VM) {
+      const seq = userSetSeq;
       try {
         const res = await VM.getVolume();
-        const v = typeof res === 'number' ? res : res?.volume;
-        if (typeof v === 'number') currentVolume = clamp(v);
+        if (seq === userSetSeq) {
+          const v = typeof res === 'number' ? res : res?.volume;
+          if (typeof v === 'number') currentVolume = clamp(v);
+        }
       } catch (e) {
         console.warn('[volumeService] getVolume failed:', e);
         markBroken();
@@ -170,6 +176,7 @@ export const volumeService = {
 
   /** Установить системную громкость (кнопки и слайдер iPhone) либо внутреннюю в Expo Go */
   setVolume(volume: number) {
+    userSetSeq++;
     const v = clamp(volume);
     currentVolume = v;
     listeners.forEach((fn) => fn(v));

@@ -365,20 +365,6 @@ function Root() {
     [engine]
   );
 
-  const handleTrackDownloaded = useCallback(
-    async (downloaded: TrackFile) => {
-      lastScanAt.current = Date.now();
-      libRef.current.set(downloaded.id, downloaded);
-      const nextTracks = [...libRef.current.values()];
-      bpmService.registerTags([downloaded]);
-      setLibCount(nextTracks.length);
-      const st = getState();
-      engine.setLibrary(nextTracks, st.order, st.lastTrackId);
-      await saveCachedTracks(nextTracks).catch(() => {});
-    },
-    [engine]
-  );
-
   const handleDeleteTrack = useCallback(
     async (target: TrackFile) => {
       lastScanAt.current = Date.now();
@@ -494,7 +480,10 @@ function Root() {
     if (!track) return;
     const apply = (txt?: string) => {
       const v = parseFloat((txt ?? '').replace(',', '.'));
-      if (isFinite(v) && v >= 40 && v <= 240) bpmService.setManual(track.id, Math.round(v * 10) / 10);
+      if (isFinite(v) && v >= 40 && v <= 240) {
+        bpmService.setManual(track.id, Math.round(v * 10) / 10);
+        bpmService.request(track, true);
+      }
     };
     if (Platform.OS === 'ios') {
       Alert.prompt(
@@ -584,9 +573,7 @@ function Root() {
             onRefresh={async () => {
               await rescan();
             }}
-            onTrackDownloaded={handleTrackDownloaded}
             onDeleteTrack={handleDeleteTrack}
-            onOpenSettings={() => setShowSettings(true)}
             bottomPad={bottomPad}
             scrollToCurrentTrigger={scrollToCurrentTrigger}
             onGestureActiveChange={(active) => setSheetScrollEnabled(!active)}

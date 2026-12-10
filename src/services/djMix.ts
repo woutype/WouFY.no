@@ -135,3 +135,54 @@ export function beatPhase(t: number, phase: number, period: number): number {
 export function wrapHalf(x: number): number {
   return x - Math.round(x);
 }
+
+export type EqTriplet = [lowDb: number, midDb: number, highDb: number];
+
+export interface MashupFrame {
+  volA: number;
+  volB: number;
+  eqA: EqTriplet;
+  eqB: EqTriplet;
+}
+
+const smoothstep = (x: number) => {
+  const t = clamp(x, 0, 1);
+  return t * t * (3 - 2 * t);
+};
+
+/**
+ * Кривые 3-полосной клубной мэшап-склейки (20% / 60% / 20%):
+ *  • 0…20%  — бит/бас трека A уходит (−24 дБ), входит бит/бас трека B (с вырезом середины −15 дБ под голос A);
+ *  • 20…80% — чистый мэшап: голос трека A (+1.5 дБ присутствие, без низов) поверх бита трека B;
+ *  • 80…100% — голос A плавно затухает, середина/голос B раскрывается до 0 дБ и 100% громкости.
+ */
+export function mashupCurvesAt(p: number): MashupFrame {
+  const q = clamp(p, 0, 1);
+
+  if (q <= 0.2) {
+    const u = smoothstep(q / 0.2);
+    return {
+      volA: 1.0 - 0.04 * u,
+      volB: Math.sin((u * Math.PI) / 2) * 0.95,
+      eqA: [-24 * u, 1.5 * u, -4 * u],
+      eqB: [0, -15, -3 * (1 - u)],
+    };
+  }
+
+  if (q < 0.8) {
+    return {
+      volA: 0.96,
+      volB: 0.95,
+      eqA: [-24, 1.5, -4],
+      eqB: [0, -15, 0],
+    };
+  }
+
+  const v = smoothstep((q - 0.8) / 0.2);
+  return {
+    volA: 0.96 * Math.cos((v * Math.PI) / 2),
+    volB: 0.95 + 0.05 * v,
+    eqA: [-24, 1.5 * (1 - v) - 12 * v, -4 - 8 * v],
+    eqB: [0, -15 * (1 - v), 0],
+  };
+}

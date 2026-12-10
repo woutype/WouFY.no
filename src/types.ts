@@ -43,6 +43,10 @@ export interface DJSettings {
   bpmTransitionEnabled: boolean;
   /** плавная S-кривая громкости (иначе — линейный фейдер на всю длительность) */
   fadeVolumeEnabled: boolean;
+  /** мэшап-склейка (20% смена бита → 60% голос A + бит B → 20% смена голоса) */
+  mashupEnabled?: boolean;
+  /** длительность мэшап-склейки, сек: 10–60 */
+  mashupDuration?: number;
 }
 
 export type RepeatMode = 'off' | 'all' | 'one';
@@ -52,6 +56,8 @@ export const DEFAULT_DJ: DJSettings = {
   crossfadeDuration: 5,
   bpmTransitionEnabled: true,
   fadeVolumeEnabled: true,
+  mashupEnabled: false,
+  mashupDuration: 30,
 };
 
 /** Звуковые эффекты (реверберация, 8D, Slowed, Speed Up) */

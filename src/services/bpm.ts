@@ -2,10 +2,20 @@ import { createAudioPlayer, AudioPlayer } from 'expo-audio';
 import { TrackFile } from '../types';
 import { BpmRecord, BeatGridRecord, getState, patchState } from './library';
 import { WoufyFX } from '../../modules/woufy-fx';
-import { EnvelopeBuilder, estimateBpm, fitBeatGrid, mixedOnset, round3, HOP } from './bpmAnalyzer';
+import {
+  EnvelopeBuilder,
+  fitBeatGrid,
+  fitGlobalPhase,
+  estimateBpmMulti,
+  mixedOnset,
+  OnsetWindow,
+  windowPercussiveness,
+  round3,
+  HOP,
+} from './bpmAnalyzer';
 
 const WIN1_SEC = 20; // окно у начала трека: темп + фаза (нужна треку B — он входит с начала)
-const WIN2_SEC = 14; // окно у конца трека: уточняет темп и даёт фазу рядом с местом склейки (трек A)
+const WIN2_SEC = 16; // дополнительные окна по всему треку для глобальной фазово-когерентной подгонки
 const STANDARD_RATES = [22050, 32000, 44100, 48000, 88200, 96000];
 const PAUSED = Symbol('paused');
 /** Офлайн-анализ через нативный модуль: без запуска плееров, мгновенно, не мешает играющей музыке */
@@ -17,7 +27,7 @@ const NATIVE = (() => {
   }
 })();
 /** версия алгоритма: результаты старых версий пересчитываются */
-const ALGO = 2;
+const ALGO = 3;
 
 type Listener = () => void;
 
@@ -123,7 +133,10 @@ class BpmService {
       if (prev?.grid) bpm[id] = { value: prev.grid.bpm, source: 'auto', grid: prev.grid };
       else delete bpm[id];
     } else {
-      bpm[id] = { value, source: 'manual', grid: prev?.grid } as BpmRecord;
+      // Сохраняем старую сетку только если она согласуется с новым ручным BPM (<4%); иначе сбрасываем для пересчёта
+      const keepGrid = prev?.grid && Math.abs(prev.grid.bpm - value) / value < 0.04 ? prev.grid : undefined;
+      bpm[id] = { value, source: 'manual', grid: keepGrid } as BpmRecord;
+      if (!keepGrid) this.failed.delete(id);
     }
     patchState({ bpm });
     this.emit();
@@ -151,7 +164,8 @@ class BpmService {
   request(track: TrackFile | undefined, urgent = false) {
     if (!track) return;
     const rec = getState().bpm?.[track.id];
-    if ((rec?.grid && (rec.source === 'manual' || rec.algo === ALGO)) || this.failed.has(track.id)) return;
+    const validGrid = Boolean(this.gridOf(track.id));
+    if ((validGrid && (rec?.source === 'manual' || rec?.algo === ALGO)) || this.failed.has(track.id)) return;
     if (this.queued.has(track.id)) {
       if (urgent) {
         this.queue = [track, ...this.queue.filter((t) => t.id !== track.id)];
@@ -298,77 +312,134 @@ class BpmService {
           }
           if (dur < 14) return finish(null);
 
-          const w1Start = dur > 90 ? Math.min(30, dur * 0.2) : 0;
-          const w1Len = Math.min(WIN1_SEC, dur - w1Start - 1);
-          const w1 = await getWin(w1Start, w1Len);
-          if (done) return;
-          if (!w1) return finish(this.paused ? PAUSED : null);
-
-          const dt1 = HOP / w1.sr;
-          const onset1 = mixedOnset(w1.energies, w1.lows);
-
-          // центр поиска темпа: известный BPM (тег / вручную) или оценка по автокорреляции
-          let center = knownBpm;
-          if (!center) {
-            const est = estimateBpm(w1.energies, w1.sr);
-            if (!est || est.confidence <= 1.15) return finish(null);
-            center = est.bpm;
-          }
-          const fit1 = fitBeatGrid(onset1, dt1, center * 0.985, center * 1.015, 0.01);
-          if (!fit1) return finish(null);
-
-          const p1 = 60 / fit1.bpm;
-          const a1 = w1.c + fit1.offset; // момент первого бита в окне 1 (время трека)
-          let bpm = fit1.bpm;
-          let anchor = a1;
-
-          // ── дополнительные окна (середина и конец трека): регрессия по моментам битов даёт темп с точностью до сотых ──
-          const anchors: { t: number; n: number }[] = [{ t: a1, n: 0 }];
-          const extra: number[] = [];
+          // ── 1. Собираем окна по всему треку (в нативном режиме офлайн — быстро и без влияния интро/ям) ──
+          const rawWindows: Window[] = [];
+          const starts: { start: number; len: number }[] = [];
           if (NATIVE) {
-            // офлайн дёшево — берём окна по всему треку: длинная база для регрессии = точность до сотых BPM
-            for (const frac of [0.3, 0.45, 0.6, 0.75, 0.88]) if (dur >= 60) extra.push(dur * frac);
+            if (dur < 45) {
+              starts.push({ start: 0, len: Math.max(10, dur - 1) });
+            } else {
+              // 5 равномерных окон по треку (включая зону начала для B и зону конца для A)
+              for (const frac of [0.12, 0.30, 0.50, 0.70, 0.85]) {
+                const st = Math.max(0, Math.min(dur - WIN2_SEC - 1, dur * frac));
+                const len = Math.min(frac === 0.30 ? WIN1_SEC : WIN2_SEC, dur - st - 1);
+                if (len >= 8) starts.push({ start: st, len });
+              }
+            }
           } else {
-            if (dur >= 150) extra.push(Math.max(w1Start + w1Len + 12, dur / 2 - 7));
-            if (dur >= 100) extra.push(dur - 34);
+            const w1Start = dur > 90 ? Math.min(30, dur * 0.2) : 0;
+            const w1Len = Math.min(WIN1_SEC, dur - w1Start - 1);
+            starts.push({ start: w1Start, len: w1Len });
+            if (dur >= 150) starts.push({ start: Math.max(w1Start + w1Len + 12, dur / 2 - 7), len: WIN2_SEC });
+            if (dur >= 100) starts.push({ start: Math.max(w1Start + w1Len + 12, dur - 34), len: WIN2_SEC });
           }
-          for (const wStart of extra) {
-            if (wStart < w1Start + w1Len + 8 || wStart + WIN2_SEC > dur - 1) continue;
-            const w = await getWin(wStart, WIN2_SEC);
+
+          for (const spec of starts) {
+            const w = await getWin(spec.start, spec.len);
             if (done) return;
             if (!w && this.paused) return finish(PAUSED);
-            if (!w) continue;
-            const fit = fitBeatGrid(mixedOnset(w.energies, w.lows), HOP / w.sr, bpm * 0.996, bpm * 1.004, 0.005);
-            if (!fit) continue;
-            const at = w.c + fit.offset;
-            const n = Math.round((at - a1) / (60 / bpm));
-            if (n >= 8) anchors.push({ t: at, n });
+            if (w) rawWindows.push(w);
           }
-          if (anchors.length >= 2) {
-            // МНК: t = t0 + n·P  → P (период). Выбросы (отклонение периода >1%) отбрасываются.
-            const m = anchors.length;
-            let sn = 0, st = 0, snn = 0, snt = 0;
-            for (const an of anchors) {
-              sn += an.n; st += an.t; snn += an.n * an.n; snt += an.n * an.t;
+          if (rawWindows.length === 0) return finish(this.paused ? PAUSED : null);
+
+          const onsetWindows: OnsetWindow[] = rawWindows.map((w) => {
+            const onset = mixedOnset(w.energies, w.lows);
+            return { onset, dt: HOP / w.sr, c: w.c, weight: windowPercussiveness(onset) };
+          });
+
+          // ── 2. Первичная оценка темпа по всем окнам сразу ──
+          let center = knownBpm;
+          if (!center) {
+            const est = estimateBpmMulti(onsetWindows);
+            if (!est || est.confidence <= 1.12) return finish(null);
+            center = est.bpm;
+          }
+
+          // Выбираем самое ударное окно для грубой подгонки BPM (±1.8%, шаг 0.02)
+          let primary = onsetWindows[0];
+          for (const w of onsetWindows) {
+            if ((w.weight ?? 0) > (primary.weight ?? 0)) primary = w;
+          }
+          const searchRadius = prevRec?.source === 'manual' ? 0.005 : 0.018;
+          const fit1 = fitBeatGrid(primary.onset, primary.dt, center * (1 - searchRadius), center * (1 + searchRadius), 0.02);
+          if (!fit1) return finish(null);
+
+          let bpm = prevRec?.source === 'manual' ? center : fit1.bpm;
+
+          // ── 3. Уточнение BPM по всем окнам (хронологическая регрессия с отбрасыванием выбросов) ──
+          if (prevRec?.source !== 'manual' && onsetWindows.length >= 2) {
+            const sortedWins = [...onsetWindows].sort((a, b) => a.c - b.c);
+            const perWinFits: { t: number; weight: number }[] = [];
+            for (const w of sortedWins) {
+              const f = fitBeatGrid(w.onset, w.dt, bpm * 0.994, bpm * 1.006, 0.005);
+              if (f) perWinFits.push({ t: w.c + f.offset, weight: w.weight ?? 1 });
             }
-            const den = m * snn - sn * sn;
-            if (den > 0) {
-              const P = (m * snt - sn * st) / den;
-              if (Math.abs(P - 60 / bpm) / (60 / bpm) < 0.01) {
-                bpm = 60 / P;
-                anchor = (st - P * sn) / m;
+            if (perWinFits.length >= 2) {
+              // Хронологическое сопоставление номеров битов с робастной фильтрацией выбросов (ямы без ударных)
+              const tRef = perWinFits[0].t;
+              const p0 = 60 / bpm;
+              let anchors = perWinFits.map((fw) => ({
+                t: fw.t,
+                n: Math.round((fw.t - tRef) / p0),
+                w: fw.weight,
+              }));
+
+              const regress = (pts: { t: number; n: number; w: number }[]) => {
+                let sw = 0, sn = 0, st = 0, snn = 0, snt = 0;
+                for (const a of pts) {
+                  sw += a.w;
+                  sn += a.w * a.n;
+                  st += a.w * a.t;
+                  snn += a.w * a.n * a.n;
+                  snt += a.w * a.n * a.t;
+                }
+                const den = sw * snn - sn * sn;
+                if (den <= 0) return null;
+                const P = (sw * snt - sn * st) / den;
+                const t0 = (st - P * sn) / sw;
+                return { P, t0 };
+              };
+
+              let reg = regress(anchors);
+              if (reg && Math.abs(reg.P - p0) / p0 < 0.01) {
+                // Отбрасываем окна с отклонением фазы > 35 мс (безбитовые ямы) и пересчитываем
+                const inliers = anchors.filter((a) => Math.abs(a.t - (reg!.t0 + a.n * reg!.P)) < 0.035);
+                if (inliers.length >= 2 && inliers.length < anchors.length) {
+                  const reg2 = regress(inliers);
+                  if (reg2 && Math.abs(reg2.P - p0) / p0 < 0.01) reg = reg2;
+                }
+                bpm = 60 / reg.P;
+              }
+            }
+
+            // ── 4. Глобальная фазово-когерентная доводка BPM (±0.12 BPM, шаг 0.005) ──
+            let bestGlobal = fitGlobalPhase(onsetWindows, bpm);
+            let bestBpm = bpm;
+            for (let cand = bpm - 0.12; cand <= bpm + 0.1201; cand += 0.005) {
+              const g = fitGlobalPhase(onsetWindows, cand);
+              if (g.score > bestGlobal.score) {
+                bestGlobal = g;
+                bestBpm = cand;
+              }
+            }
+            bpm = bestBpm;
+
+            // Привязка к круглому студийному темпу (целое или .5) ТОЛЬКО если он подтверждается реальными ударами (≥97% score)
+            const snapped = Math.round(bpm * 2) / 2;
+            if (Math.abs(bpm - snapped) < 0.06) {
+              const snapFit = fitGlobalPhase(onsetWindows, snapped);
+              if (snapFit.score >= bestGlobal.score * 0.97) {
+                bpm = snapped;
               }
             }
           }
-          // студийные треки почти всегда имеют «круглый» темп: если мы в 0.06 BPM от целого или половины — привязываемся
-          const snapped = Math.round(bpm * 2) / 2;
-          if (Math.abs(bpm - snapped) < 0.06) bpm = snapped;
 
-          const period = 60 / bpm;
-          const phase = ((anchor % period) + period) % period;
+          // ── 5. Финальная глобальная фаза строго для итогового BPM (исключает любой фазовый сдвиг после округления!) ──
+          const finalBpm = round3(bpm);
+          const { phase } = fitGlobalPhase(onsetWindows, finalBpm);
           finish({
-            bpm: Math.round((knownBpm ?? bpm) * 100) / 100,
-            grid: { bpm: round3(bpm), phase: round3(phase) },
+            bpm: Math.round((knownBpm ?? finalBpm) * 100) / 100,
+            grid: { bpm: finalBpm, phase: round3(phase) },
           });
         } catch (e) {
           console.warn('[bpm] scout error', e);

@@ -85,7 +85,7 @@ final class FxExporter {
           dryMix.outputVolume = 1.0
         }
 
-        let maxFrames: AVAudioFrameCount = 4096
+        let maxFrames: AVAudioFrameCount = spatial8d ? 1024 : 4096
         try engine.enableManualRenderingMode(.offline, format: renderFormat, maximumFrameCount: maxFrames)
         try engine.start()
 
@@ -124,6 +124,7 @@ final class FxExporter {
             angle += (2.0 * Double.pi) * dt / 8.0
             if angle > 2.0 * Double.pi { angle -= 2.0 * Double.pi }
             panMix.pan = Float(sin(angle) * 0.95)
+            panMix.outputVolume = Float(0.86 + 0.14 * cos(angle))
           }
           let status = try engine.renderOffline(framesToRender, to: buffer)
           switch status {

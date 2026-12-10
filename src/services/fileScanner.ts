@@ -5,7 +5,6 @@ import { AudioExtension, TrackFile } from '../types';
 import { WoufyFX } from '../../modules/woufy-fx';
 import { cleanupOrphanCovers, cleanupOrphanLyrics, cleanupTrash, cleanupTempCache } from './storageService';
 import { cachePathFor } from './lyrics';
-import { statsService } from './statsService';
 import { isUserCover, needsThumb, THUMB_PX } from './artwork';
 import { seedExpoGoTestTracks } from './devTestTracks';
 
@@ -285,11 +284,12 @@ async function doScan(): Promise<ScanResult> {
     cleanupTrash().catch(() => {});
     cleanupTempCache().catch(() => {});
     cleanupOrphanLyrics(activeLrcNames).catch(() => {});
-    if (removed > 0) {
+    // Чистим обложки здесь только если сейчас нет активного обогащения и нет новых неразмеченных треков
+    // (иначе enrichTracks сам выполнит gcCovers после записи свежих миниатюр)
+    if (removed > 0 && untagged === 0 && !enriching) {
       gcCovers(tracks);
     }
     pruneDeletedTrackState(validIds).catch(() => {});
-    statsService.cleanupOrphanSessions(validIds);
   }, 4000);
 
   return { tracks, added, removed, untagged };
@@ -497,11 +497,13 @@ export async function enrichTracks(
       await new Promise((r) => setTimeout(r, useNative ? 4 : 12));
     }
 
+    if (isCancelled()) return false;
     if (pending.length) onBatch(pending);
 
     // Фаза 2: миниатюры остальных треков (приоритетные — первыми); заодно миграция старых полноразмерных копий
     await thumbPass([...all.values()].filter(needsThumb).sort(byRank));
 
+    if (isCancelled()) return false;
     await saveCachedTracks([...all.values()]);
     gcCovers(all.values());
   } finally {

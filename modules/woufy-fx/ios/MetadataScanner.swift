@@ -96,9 +96,7 @@ public class MetadataScanner {
         guard let uriStr = item["uri"] as? String,
               let id = item["id"] as? String else { return }
 
-        let cleanUri = uriStr.hasPrefix("file://") ? String(uriStr.dropFirst(7)) : uriStr
-        let decoded = cleanUri.removingPercentEncoding ?? cleanUri
-        let fileURL = URL(fileURLWithPath: decoded)
+        let fileURL = parseLocalFileURL(uriStr)
 
         let meta = extractSingleFile(fileURL: fileURL, id: id, coversDirURL: coversDirURL)
         results.append(meta)
@@ -165,7 +163,7 @@ public class MetadataScanner {
         }
       }
       let idStr = item.identifier?.rawValue ?? ""
-      let isLyrics = keyString == "USLT" || keyString == "©lyr" || keyString == "lyrics" || keyString == "COMM"
+      let isLyrics = keyString == "USLT" || keyString == "SYLT" || keyString == "©lyr" || keyString == "lyrics" || keyString == "LYRICS"
         || idStr.contains("USLT") || idStr.contains("©lyr") || idStr.contains("Lyrics") || idStr.contains("lyrics")
 
       if lyrics == nil && isLyrics {

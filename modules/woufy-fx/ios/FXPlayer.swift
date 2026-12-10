@@ -24,6 +24,7 @@ final class FXPlayer {
   private let engine = AVAudioEngine()
   private let node = AVAudioPlayerNode()
   private let timePitch = AVAudioUnitTimePitch()
+  private let djEQ = AVAudioUnitEQ(numberOfBands: 3)
   private let panMix = AVAudioMixerNode()
   private let dryMix = AVAudioMixerNode()
   private let wetEQ = AVAudioUnitEQ(numberOfBands: 2)
@@ -77,11 +78,33 @@ final class FXPlayer {
   private func setupGraph() {
     engine.attach(node)
     engine.attach(timePitch)
+    engine.attach(djEQ)
     engine.attach(panMix)
     engine.attach(dryMix)
     engine.attach(wetEQ)
     engine.attach(reverb)
     engine.attach(wetMix)
+
+    // 3-полосный клубный DJ-эквалайзер для мэшап-склейки (по умолчанию в bypass — 0% нагрузки)
+    let lowBand = djEQ.bands[0]
+    lowBand.filterType = .lowShelf
+    lowBand.frequency = 220
+    lowBand.gain = 0
+    lowBand.bypass = false
+
+    let midBand = djEQ.bands[1]
+    midBand.filterType = .parametric
+    midBand.frequency = 1250
+    midBand.bandwidth = 1.8
+    midBand.gain = 0
+    midBand.bypass = false
+
+    let highBand = djEQ.bands[2]
+    highBand.filterType = .highShelf
+    highBand.frequency = 4800
+    highBand.gain = 0
+    highBand.bypass = false
+    djEQ.bypass = true
 
     let sr = engine.outputNode.outputFormat(forBus: 0).sampleRate
     let rateForGraph = sr > 0 ? sr : 44100
@@ -130,8 +153,10 @@ final class FXPlayer {
   private func connectSource(format: AVAudioFormat) {
     engine.disconnectNodeOutput(node)
     engine.disconnectNodeOutput(timePitch)
+    engine.disconnectNodeOutput(djEQ)
     engine.connect(node, to: timePitch, format: format)
-    engine.connect(timePitch, to: panMix, format: format)
+    engine.connect(timePitch, to: djEQ, format: format)
+    engine.connect(djEQ, to: panMix, format: format)
   }
 
   private func startEngineIfNeeded() {
@@ -144,14 +169,23 @@ final class FXPlayer {
     }
   }
 
+  private func onMain(_ block: @escaping () -> Void) {
+    if Thread.isMainThread {
+      block()
+    } else {
+      DispatchQueue.main.async(execute: block)
+    }
+  }
+
   private func handleConfigChange() {
     guard file != nil else { return }
-    let pos = currentTime()
+    let pos = wantsPlay ? estimatedPositionWhilePlaying() : currentTime()
     let was = wantsPlay
     engineIdlePaused = false
     startEngineIfNeeded()
     schedule(from: pos)
     if was && wantsPlay { beginPlayback() }
+    applyTapState()
   }
 
   // MARK: - Загрузка и воспроизведение
@@ -271,7 +305,10 @@ final class FXPlayer {
       startEngineIfNeeded()
       schedule(from: anchorPos)
     }
-    if wantsPlay { beginPlayback() }
+    if wantsPlay {
+      beginPlayback()
+      applyTapState()
+    }
   }
 
   func pause() {
@@ -294,13 +331,18 @@ final class FXPlayer {
     }
   }
 
+  /// Позиция в файле во время воспроизведения (используется и при configurationChange, когда node.isPlaying уже false)
+  private func estimatedPositionWhilePlaying() -> Double {
+    if let t = renderedPosition() { return max(0, min(duration, t)) }
+    let t = anchorPos + max(0, CACurrentMediaTime() - anchorWall) * rate
+    return max(0, min(duration, t))
+  }
+
   /// Позиция в файле. Пока играет — по реально отрендеренным семплам узла (точность до долей миллисекунды и не зависит от того,
   /// насколько поздно пришла команда play): именно по ней DJ-движок выравнивает удары двух треков. Иначе — запасной расчёт по часам.
   func currentTime() -> Double {
     if wantsPlay && node.isPlaying {
-      if let t = renderedPosition() { return max(0, min(duration, t)) }
-      let t = anchorPos + (CACurrentMediaTime() - anchorWall) * rate
-      return max(0, min(duration, t))
+      return estimatedPositionWhilePlaying()
     }
     return max(0, min(duration, anchorPos))
   }
@@ -352,52 +394,83 @@ final class FXPlayer {
   }
 
   func setRate(_ r: Double) {
-    // перед сменой скорости фиксируем позицию, чтобы интеграл не «прыгнул»
-    anchorPos = currentTime()
-    anchorWall = CACurrentMediaTime()
-    rate = max(0.25, min(4.0, r))
-    timePitch.rate = Float(rate)
+    onMain {
+      // перед сменой скорости фиксируем позицию, чтобы интеграл не «прыгнул»
+      self.anchorPos = self.currentTime()
+      self.anchorWall = CACurrentMediaTime()
+      self.rate = max(0.25, min(4.0, r))
+      self.timePitch.rate = Float(self.rate)
+    }
   }
 
   func setPitchCents(_ c: Double) {
-    timePitch.pitch = Float(max(-2400, min(2400, c)))
+    onMain {
+      self.timePitch.pitch = Float(max(-2400, min(2400, c)))
+    }
   }
 
   /// time-pitch — самый «дорогой» узел цепочки. Когда темп/тон не меняются (нет Slowed / Speed Up / подгона BPM) — обходим его.
   func setTempoProcessing(_ on: Bool) {
-    timePitch.bypass = !on
+    onMain {
+      self.timePitch.bypass = !on
+    }
+  }
+
+  /// 3-полосный DJ EQ для мэшап-склейки (low/mid/high в дБ: −24…+6). При нулях уходит в bypass.
+  func setDjEq(low: Double, mid: Double, high: Double) {
+    onMain {
+      let l = max(-24.0, min(6.0, low))
+      let m = max(-24.0, min(6.0, mid))
+      let h = max(-24.0, min(6.0, high))
+      let flat = abs(l) < 0.05 && abs(m) < 0.05 && abs(h) < 0.05
+      self.djEQ.bypass = flat
+      if !flat {
+        self.djEQ.bands[0].gain = Float(l)
+        self.djEQ.bands[1].gain = Float(m)
+        self.djEQ.bands[2].gain = Float(h)
+      } else {
+        self.djEQ.bands[0].gain = 0
+        self.djEQ.bands[1].gain = 0
+        self.djEQ.bands[2].gain = 0
+      }
+    }
   }
 
   /// amount: 0…100 (0 — без реверберации, 100 — атмосферный большой концертный зал)
   func setReverb(_ amount: Double) {
-    let a = max(0, min(100, amount)) / 100.0
-    let active = a > 0.001
-    reverb.bypass = !active
-    wetEQ.bypass = !active
+    onMain {
+      let a = max(0, min(100, amount)) / 100.0
+      let active = a > 0.001
+      self.reverb.bypass = !active
+      self.wetEQ.bypass = !active
 
-    if !active {
-      dryMix.outputVolume = 1.0
-      wetMix.outputVolume = 0.0
-      panMix.outputVolume = 1.0
-      return
+      if !active {
+        self.dryMix.outputVolume = 1.0
+        self.wetMix.outputVolume = 0.0
+        if !self.spatialOn { self.panMix.outputVolume = 1.0 }
+        return
+      }
+
+      // Плавная кривая посыла в зал (0…0.58) и деликатное приглушение сухого сигнала на максимуме,
+      // чтобы не было перегруза/клиппинга и сохранялась кристальная читаемость трека.
+      let wetLevel = pow(a, 1.35) * 0.58
+      let dryLevel = 1.0 - 0.18 * pow(a, 1.5)
+      self.wetMix.outputVolume = Float(wetLevel)
+      self.dryMix.outputVolume = Float(dryLevel)
+      if !self.spatialOn { self.panMix.outputVolume = 1.0 }
     }
-
-    // Плавная кривая посыла в зал (0…0.58) и деликатное приглушение сухого сигнала на максимуме,
-    // чтобы не было перегруза/клиппинга и сохранялась кристальная читаемость трека.
-    let wetLevel = pow(a, 1.35) * 0.58
-    let dryLevel = 1.0 - 0.18 * pow(a, 1.5)
-    wetMix.outputVolume = Float(wetLevel)
-    dryMix.outputVolume = Float(dryLevel)
-    panMix.outputVolume = 1.0
   }
 
   func setSpatial(_ on: Bool) {
-    spatialOn = on
-    if on {
-      if wantsPlay { startSpatialTimer() }
-    } else {
-      stopSpatialTimer()
-      panMix.pan = 0
+    onMain {
+      self.spatialOn = on
+      if on {
+        if self.wantsPlay { self.startSpatialTimer() }
+      } else {
+        self.stopSpatialTimer()
+        self.panMix.pan = 0
+        self.panMix.outputVolume = 1.0
+      }
     }
   }
 
@@ -416,8 +489,9 @@ final class FXPlayer {
       self.lastSpatialWall = now
       self.angle += (2.0 * Double.pi) * dt / 8.0
       if self.angle > 2.0 * Double.pi { self.angle -= 2.0 * Double.pi }
-      // sin — из уха в ухо; когда звук «сзади» (cos < 0) он чуть тише и глуше — эффект вращения вокруг головы
+      // sin — из уха в ухо; cos — глубина «спереди/сзади» (когда звук сзади, он мягко отдаляется)
       self.panMix.pan = Float(sin(self.angle) * 0.95)
+      self.panMix.outputVolume = Float(0.86 + 0.14 * cos(self.angle))
     }
     spatialTimer = t
     t.resume()
@@ -433,8 +507,10 @@ final class FXPlayer {
   private var samplingWanted = false
 
   func setSampling(_ on: Bool) {
-    samplingWanted = on
-    applyTapState()
+    onMain {
+      self.samplingWanted = on
+      self.applyTapState()
+    }
   }
 
   private func applyTapState() {
@@ -470,19 +546,22 @@ final class FXPlayer {
   // MARK: - Уничтожение
 
   func destroy() {
-    wantsPlay = false
-    generation += 1
-    stopSpatialTimer()
-    if tapInstalled {
-      engine.mainMixerNode.removeTap(onBus: 0)
-      tapInstalled = false
+    onMain {
+      self.cancelIdlePause()
+      self.wantsPlay = false
+      self.generation += 1
+      self.stopSpatialTimer()
+      if self.tapInstalled {
+        self.engine.mainMixerNode.removeTap(onBus: 0)
+        self.tapInstalled = false
+      }
+      self.node.stop()
+      if self.engine.isRunning { self.engine.stop() }
+      self.file = nil
+      self.onEnded = nil
+      self.tapLock.lock()
+      self.onSamples = nil
+      self.tapLock.unlock()
     }
-    node.stop()
-    if engine.isRunning { engine.stop() }
-    file = nil
-    onEnded = nil
-    tapLock.lock()
-    onSamples = nil
-    tapLock.unlock()
   }
 }

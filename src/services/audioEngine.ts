@@ -1,6 +1,6 @@
 import { createAudioPlayer } from 'expo-audio';
 import { DJSettings, DEFAULT_DJ, DEFAULT_FX, FxSettings, RepeatMode, SLOWED_RATE, SPEEDUP_RATE, TrackFile } from '../types';
-import { planMix, ratesAt, volumesAt, beatPhase, wrapHalf, MixPlan, TrackTempo, BeatGrid } from './djMix';
+import { planMix, ratesAt, volumesAt, mashupCurvesAt, beatPhase, wrapHalf, EqTriplet, MixPlan, TrackTempo, BeatGrid } from './djMix';
 import { configureAudioSession } from './audioService';
 import { volumeService } from './volumeService';
 import type { PlayerLike, PlayerStatus } from './playerLike';
@@ -61,10 +61,15 @@ interface Transition {
   /** запасной режим: 0 — темп не менялся, 1 — сменён у A, 2 — сменён и у B */
   swapStage: 0 | 1 | 2;
   swapAt: number;
-  /** нативный режим: сколько грубых фазовых перемоток B уже сделано (≤2), когда последняя, идёт ли сейчас */
+  /** нативный режим: сколько грубых фазовых перемоток B уже сделано (≤3), когда последняя, идёт ли сейчас, измеренная задержка seek */
   seeks: number;
   lastSeekAt: number;
   seeking: boolean;
+  seekLatencySec: number;
+  /** режим мэшап-склейки (3-полосный EQ-swap 20/60/20) */
+  mashup: boolean;
+  lastEqA: EqTriplet;
+  lastEqB: EqTriplet;
 }
 
 /** Подготовка трека B: загружен и стоит на своём бите, ждёт момента старта */
@@ -92,8 +97,8 @@ const TICK_IDLE_MS = 400;
  *    на середине склейки, когда оба трека звучат, A переходит к темпу B, а через ~170 мс B — к своему родному; фаза B подгоняется
  *    одной перемоткой, пока B почти не слышен. Провал в одном треке перекрывается вторым.
  */
-const FX_RATE_STEP_MS = 45;
-const FX_RATE_EPS = 0.0008;
+const FX_RATE_STEP_MS = 35;
+const FX_RATE_EPS = 0.0005;
 /** Момент ступенчатой смены темпа в запасном режиме (доля длительности склейки) */
 const STEP_SWAP_P = 0.5;
 /** Пауза между сменой темпа A и B в запасном режиме, мс */
@@ -101,10 +106,10 @@ const STEP_GAP_MS = 170;
 /** Качество коррекции высоты тона: «high» — спектральный алгоритм, без «рваного» звука на музыке */
 const PITCH_Q = 'high' as const;
 /** Опережение старта B, сек (задержка команды play) */
-const START_LEAD_SEC = 0.05;
-/** Усиление и предел фазовой автоподстройки B к битам A (нативный движок) */
-const PLL_GAIN = 0.8;
-const PLL_MAX = 0.03;
+const START_LEAD_SEC = 0.04;
+/** Усиление и предел фазовой автоподстройки B к битам A (нативный движок: жёсткий захват фазы ±2–4 мс) */
+const PLL_GAIN = 2.2;
+const PLL_MAX = 0.05;
 /** За сколько секунд до конца трека начинаем предзагрузку следующего (буферизация). */
 const PRELOAD_AHEAD_SEC = 30;
 
@@ -255,12 +260,18 @@ export class AudioEngine {
   }
 
   private handleRemote(cmd: string, pos?: number) {
-    // сразу после переключения режима плееров iOS может прислать «прерывание» сессии — это не нажатие пользователя
-    if ((cmd === 'pause' || cmd === 'play') && Date.now() < this.syncGuardUntil) return;
-    if (cmd === 'play') {
+    // сразу после переключения режима плееров iOS может прислать системное прерывание сессии — игнорируем только его,
+    // а прямые нажатия пользователя на экране блокировки / в виджете обрабатываем всегда
+    if ((cmd === 'interruption_pause' || cmd === 'interruption_play') && Date.now() < this.syncGuardUntil) {
+      this.syncLockScreenPlayback();
+      return;
+    }
+    if (cmd === 'play' || cmd === 'interruption_play') {
       if (!this.playIntent) this.togglePlay();
-    } else if (cmd === 'pause') {
+      else this.syncLockScreenPlayback();
+    } else if (cmd === 'pause' || cmd === 'interruption_pause') {
       if (this.playIntent) this.togglePlay();
+      else this.syncLockScreenPlayback();
     } else if (cmd === 'toggle') this.togglePlay();
     else if (cmd === 'next') this.next();
     else if (cmd === 'previous') this.previous();
@@ -314,6 +325,7 @@ export class AudioEngine {
     this.fx = fx;
     this.fxd = deriveFx(fx);
     this.updateMode();
+    if (this.currentTrack) this.syncLockScreenPlayback();
   }
 
   /**
@@ -321,7 +333,10 @@ export class AudioEngine {
    * его time-pitch меняет темп плавно, без «рваного» звука, который даёт AVPlayer при частой смене скорости.
    */
   private updateMode() {
-    const needFx = this.fxd.reverb > 0 || this.fxd.spatial || (this.dj.crossfadeEnabled && this.dj.bpmTransitionEnabled);
+    const needFx =
+      this.fxd.reverb > 0 ||
+      this.fxd.spatial ||
+      (this.dj.crossfadeEnabled && (this.dj.bpmTransitionEnabled || Boolean(this.dj.mashupEnabled)));
     const want: 'native' | 'fx' = needFx && fxNativeAvailable() ? 'fx' : 'native';
     if (want === 'native' && this.mode === 'fx') {
       // Эффекты выключили, пока музыка играет: пересоздавать плееры посреди трека — значит прервать звук.
@@ -355,7 +370,10 @@ export class AudioEngine {
   private applyPendingMode(restore: boolean) {
     if (!this.pendingNative || this.mode !== 'fx') return;
     this.pendingNative = false;
-    const needFx = this.fxd.reverb > 0 || this.fxd.spatial || (this.dj.crossfadeEnabled && this.dj.bpmTransitionEnabled);
+    const needFx =
+      this.fxd.reverb > 0 ||
+      this.fxd.spatial ||
+      (this.dj.crossfadeEnabled && (this.dj.bpmTransitionEnabled || Boolean(this.dj.mashupEnabled)));
     if (needFx && fxNativeAvailable()) return;
     this.switchMode('native', restore);
   }
@@ -601,6 +619,28 @@ export class AudioEngine {
     const wantedId = prevCurrentId ?? savedLastId;
     const d = this.deriveQueue(wantedId);
     let index = d.index;
+    const prevWasDeleted = Boolean(prevCurrentId && !byId.has(prevCurrentId));
+
+    if (prevWasDeleted) {
+      if (this.trans) this.cancelTransition();
+      this.playIntent = false;
+      this.playToken++;
+      safe(() => {
+        this.A.pause();
+        this.B.pause();
+      });
+      statsService.finalizeCurrent(true);
+      index = d.queue.length > 0 ? 0 : -1;
+      this.set({ queue: d.queue, index, isPlaying: false, duration: 0, pinned: d.pinned });
+      if (index >= 0) {
+        this.prepare(index);
+      } else {
+        safe(() => WoufyFX?.clearNowPlaying());
+        this.notifyTrackChange();
+      }
+      return;
+    }
+
     if (index < 0 && d.queue.length > 0 && !this.playIntent) index = 0;
 
     const changed = d.queue[index]?.id !== prevCurrentId;
@@ -617,6 +657,7 @@ export class AudioEngine {
     safe(() => {
       this.load(this.A, uri);
       this.A.volume = this.master();
+      this.A.setDjEq?.(0, 0, 0);
     });
     this.applyFx(this.A);
     this.updateLockScreen(this.A, t);
@@ -833,8 +874,11 @@ export class AudioEngine {
       const libIdx = this.library.findIndex((t) => t.id === id);
       if (libIdx >= 0) {
         this.query = '';
+        this.searchLyrics = false;
+        this.onlyWithLyrics = false;
+        this.onlyWithArtwork = false;
         const d = this.deriveQueue(id, false);
-        this.set({ queue: d.queue, index: d.index, filtered: false, customReordered: false });
+        this.set({ queue: d.queue, index: d.index, shuffle: false, filtered: false, pinned: d.pinned, customReordered: false });
         if (d.index >= 0) this.playIndex(d.index, seekTo);
       }
     }
@@ -858,6 +902,9 @@ export class AudioEngine {
     // сбрасываем поиск/сортировку ВНУТРИ движка, иначе deriveQueue пересортирует/отфильтрует очередь
     this.query = '';
     this.sortMode = 'default';
+    this.searchLyrics = false;
+    this.onlyWithLyrics = false;
+    this.onlyWithArtwork = false;
     const d = this.deriveQueue(selectedId, false);
     this.prep = null;
     this.set({ queue: d.queue, index: d.index, sort: 'default', filtered: false, shuffle: false, pinned: d.pinned, customReordered: false });
@@ -934,7 +981,9 @@ export class AudioEngine {
     const uri = resolveTrackUri(t.uri || t.id);
     safe(() => {
       this.B.pause();
+      this.B.setDjEq?.(0, 0, 0);
       this.load(a, uri);
+      a.setDjEq?.(0, 0, 0);
       if (typeof seekTo === 'number' && seekTo > 0) {
         a.seekTo(seekTo);
       }
@@ -996,16 +1045,23 @@ export class AudioEngine {
 
       // Если плеер пуст или еще не был готов: загружаем текущий трек с гарантированным URI
       if (cur && !(safe(() => a.isLoaded) ?? false)) {
+        this.set({ isPlaying: true });
+        this.syncLockScreenPlayback();
         this.performLoadAndPlay(cur, this.getPosition(), token);
         return;
       }
 
       const doPlay = () => {
         if (token !== this.playToken || !this.playIntent) return;
+        // при возобновлении посреди DJ-склейки сбрасываем опорную метку времени, чтобы пауза не «съела» переход
+        if (this.trans) this.trans.lastTickAt = Date.now();
         safe(() => {
           a.muted = false;
           a.play();
-          to?.play();
+          if (to) {
+            to.muted = false;
+            to.play();
+          }
         });
       };
       if (this.audioSessionConfigured) {
@@ -1091,7 +1147,7 @@ export class AudioEngine {
     safe(() => this.A.seekTo(clamped));
     const fx = WoufyFX;
     if (fx) {
-      safe(() => fx.updateNowPlaying(clamped, this.state.isPlaying ? 1.0 : 0.0));
+      safe(() => fx.updateNowPlaying(clamped, this.state.isPlaying ? this.fxd.speed : 0.0));
     }
   }
 
@@ -1115,7 +1171,7 @@ export class AudioEngine {
         const art = peekFullArtwork(cur) ?? cur.artworkUri ?? null;
         safe(() => {
           fx.setNowPlaying(cur.title, cur.artist, cur.album || 'WouFY.no', art, s.duration);
-          fx.updateNowPlaying(typeof pos === 'number' ? pos : 0, this.state.isPlaying ? 1.0 : 0.0);
+          fx.updateNowPlaying(typeof pos === 'number' ? pos : 0, this.state.isPlaying ? this.fxd.speed : 0.0);
         });
       }
     }
@@ -1144,7 +1200,10 @@ export class AudioEngine {
       this.errorSkips = 0;
     }
 
-    if (Object.keys(patch).length) this.set(patch);
+    if (Object.keys(patch).length) {
+      this.set(patch);
+      if (patch.isPlaying !== undefined) this.syncLockScreenPlayback();
+    }
 
     if (s.error && this.playIntent) {
       this.handleTrackError();
@@ -1190,6 +1249,7 @@ export class AudioEngine {
         this.B.pause();
       });
       this.set({ isPlaying: false });
+      this.syncLockScreenPlayback();
     }
   }
 
@@ -1225,6 +1285,7 @@ export class AudioEngine {
         this.A.seekTo(0);
       });
       this.set({ isPlaying: false });
+      this.syncLockScreenPlayback();
     } else {
       this.playIndex(n);
     }
@@ -1334,7 +1395,10 @@ export class AudioEngine {
       return;
     }
 
-    const X = this.dj.crossfadeDuration;
+    const isMashup = Boolean(this.dj.mashupEnabled && this.mode === 'fx');
+    const rawX = isMashup ? clamp(Math.round(this.dj.mashupDuration ?? 30), 10, 60) : this.dj.crossfadeDuration;
+    // Для коротких треков мягко ужимаем длительность склейки, чтобы переход всё равно состоялся
+    const X = isMashup ? Math.min(rawX, Math.max(6, Math.floor(dur * 0.48))) : rawX;
     const remaining0 = dur - pos;
     // фоновый анализ BPM не мешает только вдали от склейки: перед ней и во время неё он приостанавливается
     this.setBusy(this.dj.crossfadeEnabled && remaining0 <= PRELOAD_AHEAD_SEC + X * 1.5 + 10);
@@ -1374,8 +1438,13 @@ export class AudioEngine {
     const now = Date.now();
     const master = this.master();
     const initialRateB = plan.tempo ? clamp(plan.bpmA / plan.targetBpm, 0.5, 2) : 1;
+    const initEqA: EqTriplet = [0, 0, 0];
+    const initEqB: EqTriplet = isMashup ? [0, -15, -3] : [0, 0, 0];
     this.setRate(idle, initialRateB);
     safe(() => {
+      a.setDjEq?.(initEqA[0], initEqA[1], initEqA[2]);
+      idle.setDjEq?.(initEqB[0], initEqB[1], initEqB[2]);
+      idle.muted = false;
       idle.volume = 0;
       a.volume = master;
       idle.play();
@@ -1403,6 +1472,10 @@ export class AudioEngine {
       seeks: 0,
       lastSeekAt: now,
       seeking: false,
+      seekLatencySec: 0.025,
+      mashup: isMashup,
+      lastEqA: initEqA,
+      lastEqB: initEqB,
     };
     this.setTickRate(TICK_MS);
     this.set({ mixing: true });
@@ -1412,14 +1485,35 @@ export class AudioEngine {
   private driveTransition(pos: number, dur: number) {
     const t = this.trans!;
     const now = Date.now();
-    // прогресс считаем только по времени, когда реально играем (пауза посреди склейки не «съедает» её)
-    t.elapsedMs += Math.min(120, now - t.lastTickAt);
+    // прогресс считаем по реальному времени воспроизведения (при паузе lastTickAt сбрасывается на resume,
+    // а верхняя граница 2500 мс позволяет склейке корректно идти даже в фоне iOS, где setInterval троттлится до ~1 Гц)
+    t.elapsedMs += Math.min(2500, Math.max(0, now - t.lastTickAt));
     t.lastTickAt = now;
     const p = clamp(t.elapsedMs / t.durationMs, 0, 1);
 
-    // ── громкость: A 100%→0, B 0→100% одновременно ──
-    const { volA, volB } = volumesAt(p, this.dj.fadeVolumeEnabled);
+    // ── громкость и (в режиме мэшапа) 3-полосный EQ-swap ──
     const master = this.master();
+    let volA: number;
+    let volB: number;
+    if (t.mashup) {
+      const m = mashupCurvesAt(p);
+      volA = m.volA;
+      volB = m.volB;
+      const eqDiff = (a: EqTriplet, b: EqTriplet) =>
+        Math.abs(a[0] - b[0]) >= 0.25 || Math.abs(a[1] - b[1]) >= 0.25 || Math.abs(a[2] - b[2]) >= 0.25;
+      if (eqDiff(m.eqA, t.lastEqA) || p >= 1) {
+        safe(() => t.from.setDjEq?.(m.eqA[0], m.eqA[1], m.eqA[2]));
+        t.lastEqA = m.eqA;
+      }
+      if (eqDiff(m.eqB, t.lastEqB) || p >= 1) {
+        safe(() => t.to.setDjEq?.(m.eqB[0], m.eqB[1], m.eqB[2]));
+        t.lastEqB = m.eqB;
+      }
+    } else {
+      const v = volumesAt(p, this.dj.fadeVolumeEnabled);
+      volA = v.volA;
+      volB = v.volB;
+    }
     const targetA = volA * master;
     const targetB = volB * master;
     if (Math.abs(targetA - t.lastVolA) >= 0.006 || p >= 1) {
@@ -1437,7 +1531,9 @@ export class AudioEngine {
       else this.driveSteppedTempo(t, p, pos, now);
     }
 
-    if (p >= 0.5 && !t.uiSwitched) this.switchUiToIncoming();
+    // В мэшапе UI переключается на новый трек на 80% (когда вступает голос B), в обычной склейке — на 50%
+    const uiSwitchPoint = t.mashup ? 0.8 : 0.5;
+    if (p >= uiSwitchPoint && !t.uiSwitched) this.switchUiToIncoming();
     // A дошёл до конца файла — склейка завершена
     if (p >= 1 || pos >= dur - 0.06) this.commitTransition();
   }
@@ -1448,41 +1544,52 @@ export class AudioEngine {
    * только через 0.6 с — удары «двоились». Теперь: (1) позиция нативного плеера считается по реально отрендеренным семплам,
    * (2) в первые доли склейки, пока B почти не слышен, он одной короткой перемоткой встаёт на бит, (3) дальше фазу доводит быстрый PLL.
    */
-  private driveSmoothTempo(t: Transition, p: number, pos: number, now: number) {
+  private driveSmoothTempo(t: Transition, p: number, _pos: number, now: number) {
     if (now - t.lastRateAt < FX_RATE_STEP_MS) return;
     const base = ratesAt(t.plan, p);
     let rateB = base.rateB;
 
-    if (t.plan.beatSync && t.elapsedMs > 140 && !t.seeking) {
+    if (t.plan.beatSync && t.elapsedMs > 90 && !t.seeking) {
+      // Читаем позиции A и B подряд в один момент времени — без джиттера между вызовами
+      const ta = safe(() => t.from.currentTime);
       const tb = safe(() => t.to.currentTime);
-      if (tb !== undefined && Number.isFinite(tb)) {
-        const phiA = beatPhase(pos, t.plan.phaseA, t.plan.periodA);
+      if (ta !== undefined && tb !== undefined && Number.isFinite(ta) && Number.isFinite(tb)) {
+        const phiA = beatPhase(ta, t.plan.phaseA, t.plan.periodA);
         const phiB = beatPhase(tb, t.plan.phaseB, t.plan.periodB);
-        const err = wrapHalf(phiA - phiB); // >0 — B отстаёт от бита
+        const err = wrapHalf(phiA - phiB); // >0 — B отстаёт от бита A
         const errSec = err * t.plan.periodB; // то же в секундах файла B
 
-        // грубая подгонка: одна короткая перемотка, пока B тихий (громкость B при p<0.16 ниже −20 дБ)
-        if (t.seeks < 2 && p < 0.16 && now - t.lastSeekAt > 380 && Math.abs(errSec) > 0.012 && Math.abs(errSec) < 0.3) {
+        // 1. Бесшумная точная подгонка перемоткой, пока B почти не слышен:
+        // до 3 итераций с измерением фактической задержки seek — к моменту выхода B на слышимую громкость ошибка < 6 мс
+        const seekWindowP = t.mashup ? 0.05 : 0.16;
+        if (t.seeks < 3 && p < seekWindowP && now - t.lastSeekAt > 180 && Math.abs(errSec) > 0.006 && Math.abs(errSec) < 0.35) {
           t.seeks++;
           t.seeking = true;
           t.lastSeekAt = now;
           const rb = Math.max(0.5, t.lastRateB / Math.max(this.fxd.speed, 0.01));
-          Promise.resolve(safe(() => t.to.seekTo(Math.max(0, tb + errSec + 0.02 * rb))))
+          const seekSentAt = Date.now();
+          const targetB = Math.max(0, tb + errSec + t.seekLatencySec * rb);
+          Promise.resolve(safe(() => t.to.seekTo(targetB)))
             .catch(() => {})
             .finally(() => {
+              const rttSec = Math.min(0.08, Math.max(0.005, (Date.now() - seekSentAt) / 1000));
+              t.seekLatencySec = t.seekLatencySec * 0.5 + rttSec * 0.5;
               t.seeking = false;
               t.lastSeekAt = Date.now();
               t.corr = 0;
             });
           return;
         }
-        // тонкая подгонка: чуть подруливаем скорость B (без перемоток)
+
+        // 2. Жёсткий фазовый PLL на всём слышимом участке склейки (держит удары в ±2–4 мс)
         const target = clamp(err * PLL_GAIN, -PLL_MAX, PLL_MAX);
-        t.corr += (target - t.corr) * 0.3;
+        t.corr += (target - t.corr) * 0.55;
       }
     }
-    // поправка гасится к концу склейки, чтобы B пришёл ровно в родной темп (1.0) без последнего «ступенчатого» изменения
-    rateB *= 1 + t.corr * (1 - p);
+
+    // Полная сила PLL до p = 0.85 (весь слышимый стык), затем плавное сведение к 0 до p = 1.0 (родной темп B)
+    const pllFade = p < 0.85 ? 1 : clamp((1 - p) / 0.15, 0, 1);
+    rateB *= 1 + t.corr * pllFade;
 
     const fa = base.rateA * this.fxd.speed;
     const fb = rateB * this.fxd.speed;
@@ -1545,6 +1652,7 @@ export class AudioEngine {
     const idx = this.state.queue.findIndex((x) => x.id === t.toId);
     if (idx < 0) return;
     t.uiSwitched = true;
+    statsService.finalizeCurrent(false);
     this.pushHistory(this.currentTrack?.id, t.toId);
     const track = this.state.queue[idx];
     safe(() => t.from.clearLockScreenControls());
@@ -1560,6 +1668,8 @@ export class AudioEngine {
     safe(() => {
       t.from.pause();
       t.from.volume = 0;
+      t.from.setDjEq?.(0, 0, 0);
+      t.to.setDjEq?.(0, 0, 0);
     });
     this.setRate(t.to, 1.0); // в запасном режиме B к этому моменту уже на 1.0 — кэш скорости пропустит повторную установку
     // бывший A остановлен: его скорость сбрасывается при следующей загрузке файла (у AVPlayer смена скорости на паузе может запустить воспроизведение)
@@ -1587,6 +1697,8 @@ export class AudioEngine {
     safe(() => {
       t.to.pause();
       t.to.volume = 0;
+      t.to.setDjEq?.(0, 0, 0);
+      t.from.setDjEq?.(0, 0, 0);
       t.from.volume = this.master();
     });
     if (this.mode === 'fx') this.setRate(t.to, 1.0);
@@ -1614,7 +1726,7 @@ export class AudioEngine {
           this.state.duration > 0 ? this.state.duration : 0
         );
         const pos = this.getPosition();
-        fx.updateNowPlaying(pos, this.state.isPlaying ? 1.0 : 0.0);
+        fx.updateNowPlaying(pos, this.state.isPlaying ? this.fxd.speed : 0.0);
       });
       // на экран блокировки — оригинал обложки (миниатюра там выглядела бы размытой)
       getFullArtwork(t)
@@ -1622,7 +1734,7 @@ export class AudioEngine {
           if (!full || full === t.artworkUri || this.currentTrack?.id !== t.id) return;
           safe(() => {
             fx.setNowPlaying(t.title, t.artist, t.album || 'WouFY.no', full, this.state.duration > 0 ? this.state.duration : 0);
-            fx.updateNowPlaying(this.getPosition(), this.state.isPlaying ? 1.0 : 0.0);
+            fx.updateNowPlaying(this.getPosition(), this.state.isPlaying ? this.fxd.speed : 0.0);
           });
         })
         .catch(() => {});
@@ -1643,7 +1755,7 @@ export class AudioEngine {
     if (fx) {
       safe(() => {
         const pos = this.getPosition();
-        fx.updateNowPlaying(pos, this.state.isPlaying ? 1.0 : 0.0);
+        fx.updateNowPlaying(pos, this.state.isPlaying ? this.fxd.speed : 0.0);
       });
     }
   }

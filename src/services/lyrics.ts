@@ -637,8 +637,9 @@ export async function loadLyrics(track: TrackFile, duration: number, allowOnline
 }
 
 const fmt = (t: number) => {
-  const m = Math.floor(t / 60);
-  const s = t - m * 60;
+  const totalCs = Math.max(0, Math.round(t * 100));
+  const m = Math.floor(totalCs / 6000);
+  const s = (totalCs - m * 6000) / 100;
   return `${String(m).padStart(2, '0')}:${s.toFixed(2).padStart(5, '0')}`;
 };
 
