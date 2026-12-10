@@ -22,28 +22,46 @@ const normWord = (w: string) =>
     .replace(/ё/g, 'е')
     .replace(/[^\p{L}\p{N}]/gu, '');
 
+let levBufA = new Uint16Array(64);
+let levBufB = new Uint16Array(64);
+
 function lev(a: string, b: string): number {
   const m = a.length;
   const n = b.length;
   if (!m) return n;
   if (!n) return m;
-  let prev = new Array(n + 1);
-  let cur = new Array(n + 1);
+  if (n + 1 > levBufA.length) {
+    levBufA = new Uint16Array(n + 16);
+    levBufB = new Uint16Array(n + 16);
+  }
+  let prev = levBufA;
+  let cur = levBufB;
   for (let j = 0; j <= n; j++) prev[j] = j;
   for (let i = 1; i <= m; i++) {
     cur[0] = i;
+    const ac = a.charCodeAt(i - 1);
     for (let j = 1; j <= n; j++) {
-      cur[j] = Math.min(prev[j] + 1, cur[j - 1] + 1, prev[j - 1] + (a[i - 1] === b[j - 1] ? 0 : 1));
+      const cost = ac === b.charCodeAt(j - 1) ? 0 : 1;
+      const del = prev[j] + 1;
+      const ins = cur[j - 1] + 1;
+      const sub = prev[j - 1] + cost;
+      cur[j] = del < ins ? (del < sub ? del : sub) : ins < sub ? ins : sub;
     }
-    [prev, cur] = [cur, prev];
+    const tmp = prev;
+    prev = cur;
+    cur = tmp;
   }
   return prev[n];
 }
 
 const pairScore = (a: string, b: string): number => {
   if (a === b) return a.length <= 2 ? 1 : 2.2;
-  if (a.length >= 4 && b.length >= 4) {
-    const d = lev(a, b) / Math.max(a.length, b.length);
+  const la = a.length;
+  const lb = b.length;
+  if (la >= 4 && lb >= 4) {
+    const maxL = la > lb ? la : lb;
+    if (Math.abs(la - lb) / maxL > 0.38) return -1.1;
+    const d = lev(a, b) / maxL;
     if (d <= 0.25) return 1.4;
     if (d <= 0.38) return 0.6;
   }
@@ -92,9 +110,21 @@ export function alignWords(
       if (w) R.push({ w, t: r.start });
     }
   }
-  const n = L.length;
-  const m = R.length;
+  const n = Math.min(L.length, 1200);
+  const m = Math.min(R.length, 1200);
   if (n < 8 || m < 8) return null;
+
+  // Мемоизация pairScore для повторяющихся слов (припевы) — в 5–10× меньше вызовов lev()
+  const scoreCache = new Map<string, number>();
+  const getScore = (a: string, b: string): number => {
+    if (a === b) return a.length <= 2 ? 1 : 2.2;
+    const k = a < b ? `${a}\0${b}` : `${b}\0${a}`;
+    const hit = scoreCache.get(k);
+    if (hit !== undefined) return hit;
+    const sc = pairScore(a, b);
+    scoreCache.set(k, sc);
+    return sc;
+  };
 
   // Нидлман–Вунш со свободными концами
   const GAP = 0.55;
@@ -102,8 +132,9 @@ export function alignWords(
   const H = new Float32Array((n + 1) * W);
   const T = new Uint8Array((n + 1) * W); // 0 диагональ, 1 вверх (пропуск слова текста), 2 влево (пропуск узнанного слова)
   for (let i = 1; i <= n; i++) {
+    const lw = L[i - 1].w;
     for (let j = 1; j <= m; j++) {
-      const diag = H[(i - 1) * W + (j - 1)] + pairScore(L[i - 1].w, R[j - 1].w);
+      const diag = H[(i - 1) * W + (j - 1)] + getScore(lw, R[j - 1].w);
       const up = H[(i - 1) * W + j] - GAP;
       const left = H[i * W + (j - 1)] - GAP;
       let best = diag;

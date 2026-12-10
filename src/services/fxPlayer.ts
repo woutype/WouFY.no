@@ -12,7 +12,7 @@ export const fxNativeAvailable = (): boolean => {
 };
 
 /** Запущено ли приложение внутри Expo Go (там нельзя подключать собственные нативные модули — это ограничение самого Expo Go) */
-export const runningInExpoGo = (): boolean => {
+const runningInExpoGo = (): boolean => {
   try {
     return typeof isRunningInExpoGo === 'function' && isRunningInExpoGo();
   } catch {
@@ -21,7 +21,7 @@ export const runningInExpoGo = (): boolean => {
 };
 
 /** Диагностика нативного движка — отображается в настройках, чтобы было видно, что именно не так */
-export const fxDiag: { loads: number; lastError?: string } = { loads: 0 };
+const fxDiag: { loads: number; lastError?: string } = { loads: 0 };
 export const fxDiagnostics = () => ({
   moduleFound: WoufyFX !== null && WoufyFX !== undefined,
   available: fxNativeAvailable(),
@@ -62,10 +62,12 @@ function ensureSubscriptions() {
 export class FxPlayer implements PlayerLike {
   readonly isFx = true;
   readonly isAudioSamplingSupported = true;
-  muted = false;
+  private _muted = false;
 
   private id = `fx${nextId++}`;
   private chain: Promise<unknown> = Promise.resolve();
+  private pendingOps = 0;
+  private loadGen = 0;
   private _duration = 0;
   private _loaded = false;
   private wantPlay = false;
@@ -75,7 +77,6 @@ export class FxPlayer implements PlayerLike {
   private lastError: unknown;
   private statusCbs = new Set<StatusCb>();
   private sampleCbs = new Set<SampleCb>();
-  private timer: ReturnType<typeof setInterval> | null = null;
   private lockOwner = false;
   private meta: { title: string; artist: string; album: string; art: string | null } | null = null;
 
@@ -83,12 +84,17 @@ export class FxPlayer implements PlayerLike {
     ensureSubscriptions();
     registry.set(this.id, this);
     WoufyFX?.create(this.id);
-    // статус нужен лишь для «загрузился / доиграл / ошибка»: 4 раза в секунду достаточно (раньше 10 на каждый из двух плееров)
-    this.timer = setInterval(() => this.emitStatus(), 250);
   }
 
   private enqueue<T>(fn: () => Promise<T>): Promise<T> {
-    const p = this.chain.then(fn);
+    this.pendingOps++;
+    const p = this.chain.then(async () => {
+      try {
+        return await fn();
+      } finally {
+        this.pendingOps = Math.max(0, this.pendingOps - 1);
+      }
+    });
     this.chain = p.catch((e) => {
       this.lastError = e;
     });
@@ -98,6 +104,7 @@ export class FxPlayer implements PlayerLike {
   /* ───── загрузка и управление ───── */
 
   replace(source: { uri: string } | null) {
+    const gen = ++this.loadGen;
     this._loaded = false;
     this._duration = 0;
     this.finished = false;
@@ -106,28 +113,31 @@ export class FxPlayer implements PlayerLike {
     const fx = WoufyFX;
     if (!uri || !fx) return;
     this.enqueue(async () => {
+      if (gen !== this.loadGen) return;
       await fx.activateSession().catch(() => {});
       const d = await fx.load(this.id, uri);
+      if (gen !== this.loadGen) return;
       if (!d || d <= 0) throw new Error('файл не открылся в нативном движке: ' + uri.slice(-40));
       fxDiag.loads++;
       fxDiag.lastError = undefined;
       this.lastError = undefined;
       this._duration = d;
       this._loaded = true;
-      fx.setVolume(this.id, this.muted ? 0 : this._volume);
+      fx.setVolume(this.id, this._muted ? 0 : this._volume);
       if (this.lockOwner && this.meta) {
         fx.setNowPlaying(this.meta.title, this.meta.artist, this.meta.album, this.meta.art, d);
         this.syncNowPlaying();
       }
       this.emitStatus();
     }).catch((e) => {
+      if (gen !== this.loadGen) return;
       this.lastError = e;
       fxDiag.lastError = String(e);
       this.emitStatus();
     });
   }
 
-  /** Атомарная загрузка + старт за один нативный вызов (без двойной активации сессии и лишних перескоков через мост) */
+  /** Атомарная загрузка + старт за один нативный вызов (без ожидания в цепочке промисов и без двойной сессии) */
   loadAndPlay(uri: string, seekTo = 0) {
     this._loaded = false;
     this._duration = 0;
@@ -142,42 +152,57 @@ export class FxPlayer implements PlayerLike {
       this.play();
       return;
     }
-    this.enqueue(async () => {
-      const d = await fx.loadAndPlay!(this.id, uri, Math.max(0, seekTo));
-      if (!d || d <= 0) throw new Error('файл не открылся в нативном движке: ' + uri.slice(-40));
-      fxDiag.loads++;
-      fxDiag.lastError = undefined;
-      this.lastError = undefined;
-      this._duration = d;
-      this._loaded = true;
-      fx.setVolume(this.id, this.muted ? 0 : this._volume);
-      if (this.lockOwner && this.meta) {
-        fx.setNowPlaying(this.meta.title, this.meta.artist, this.meta.album, this.meta.art, d);
-        this.syncNowPlaying();
-      }
-      this.emitStatus();
-    }).catch((e) => {
-      this.lastError = e;
-      fxDiag.lastError = String(e);
-      this.emitStatus();
-    });
+    const gen = ++this.loadGen;
+    fx.loadAndPlay(this.id, uri, Math.max(0, seekTo))
+      .then((d) => {
+        if (gen !== this.loadGen) return;
+        if (!d || d <= 0) throw new Error('файл не открылся в нативном движке: ' + uri.slice(-40));
+        fxDiag.loads++;
+        fxDiag.lastError = undefined;
+        this.lastError = undefined;
+        this._duration = d;
+        this._loaded = true;
+        fx.setVolume(this.id, this._muted ? 0 : this._volume);
+        if (this.lockOwner && this.meta) {
+          fx.setNowPlaying(this.meta.title, this.meta.artist, this.meta.album, this.meta.art, d);
+          this.syncNowPlaying();
+        }
+        this.emitStatus();
+      })
+      .catch((e) => {
+        if (gen !== this.loadGen) return;
+        this.lastError = e;
+        fxDiag.lastError = String(e);
+        this.emitStatus();
+      });
   }
 
   play() {
     this.wantPlay = true;
     this.finished = false;
-    this.enqueue(async () => {
+    const run = async () => {
+      if (!this.wantPlay) return;
       await WoufyFX?.play(this.id);
       this.syncNowPlaying();
-    }).catch(() => {});
+      this.emitStatus();
+    };
+    if (this.pendingOps > 0) {
+      this.enqueue(run).catch(() => {});
+    } else {
+      run().catch(() => {});
+    }
   }
 
   pause() {
+    this.loadGen++;
     this.wantPlay = false;
-    this.enqueue(async () => {
-      await WoufyFX?.pause(this.id);
-      this.syncNowPlaying();
-    }).catch(() => {});
+    try {
+      WoufyFX?.pause(this.id);
+    } catch {
+      /* ignore */
+    }
+    this.syncNowPlaying();
+    this.emitStatus();
   }
 
   seekTo(seconds: number): Promise<void> {
@@ -232,12 +257,21 @@ export class FxPlayer implements PlayerLike {
     }
   }
 
+  get muted() {
+    return this._muted;
+  }
+  set muted(m: boolean) {
+    if (this._muted === m) return;
+    this._muted = m;
+    WoufyFX?.setVolume(this.id, this._muted ? 0 : this._volume);
+  }
+
   get volume() {
     return this._volume;
   }
   set volume(v: number) {
     this._volume = Math.max(0, Math.min(1, v));
-    WoufyFX?.setVolume(this.id, this.muted ? 0 : this._volume);
+    WoufyFX?.setVolume(this.id, this._muted ? 0 : this._volume);
   }
 
   get currentTime(): number {
@@ -333,8 +367,7 @@ export class FxPlayer implements PlayerLike {
   }
 
   remove() {
-    if (this.timer) clearInterval(this.timer);
-    this.timer = null;
+    this.loadGen++;
     registry.delete(this.id);
     this.statusCbs.clear();
     this.sampleCbs.clear();

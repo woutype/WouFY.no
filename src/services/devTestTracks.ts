@@ -2,11 +2,13 @@ import * as FileSystem from 'expo-file-system/legacy';
 import { Asset } from 'expo-asset';
 import { WoufyFX } from '../../modules/woufy-fx';
 
-const TEST_TRACK_ASSETS: Array<{ filename: string; load: () => number }> = [
-  { filename: 'test_track_1.mp3', load: () => require('../../test-tracks/test_track_1.mp3') },
-  { filename: 'test_track_2.mp3', load: () => require('../../test-tracks/test_track_2.mp3') },
-  { filename: 'test_track_3.mp3', load: () => require('../../test-tracks/test_track_3.mp3') },
-];
+const TEST_TRACK_ASSETS: Array<{ filename: string; load: () => number }> = __DEV__
+  ? [
+      { filename: 'test_track_1.mp3', load: () => require('../../test-tracks/test_track_1.mp3') },
+      { filename: 'test_track_2.mp3', load: () => require('../../test-tracks/test_track_2.mp3') },
+      { filename: 'test_track_3.mp3', load: () => require('../../test-tracks/test_track_3.mp3') },
+    ]
+  : [];
 
 let seeded = false;
 

@@ -7,7 +7,7 @@ if (Platform.OS === 'android' && UIManager.setLayoutAnimationEnabledExperimental
   UIManager.setLayoutAnimationEnabledExperimental(true);
 }
 import { enrichTracks, scanLibrary, startLibraryWatcher } from './src/services/fileScanner';
-import { isUserCover } from './src/services/artwork';
+import { invalidateArtworkCache, isUserCover } from './src/services/artwork';
 import { sampleBus } from './src/services/sampleBus';
 import { musicHaptics } from './src/services/musicHaptics';
 import { bpmService } from './src/services/bpm';
@@ -64,8 +64,18 @@ function Root() {
   const lastScanAt = useRef(0);
   const progress = useRef(new Animated.Value(1)).current;
 
-  // перерисовка при появлении нового BPM
-  useSyncExternalStore(subscribeBpm, () => bpmService.version);
+  // перерисовка только когда изменился BPM именно ТЕКУЩЕГО трека (фоновый анализ следующих треков не трогает UI)
+  const curIdForBpm = state.queue[state.index]?.id;
+  const bpmKey = useSyncExternalStore(
+    subscribeBpm,
+    () => (curIdForBpm ? `${bpmService.get(curIdForBpm) ?? ''}|${bpmService.sourceOf(curIdForBpm) ?? ''}` : '')
+  );
+  void bpmKey;
+
+  // Сбрасываем блокировку горизонтального свайпа при смене вкладки или раскрытии плеера
+  useEffect(() => {
+    setSheetScrollEnabled(true);
+  }, [sheet, expanded]);
 
   const allTracks = useMemo(() => engine.libraryOrder(), [engine, state.queue, libCount]);
 
@@ -245,20 +255,20 @@ function Root() {
     return () => clearTimeout(t);
   }, [engine, search, searchLyrics, onlyWithLyrics, onlyWithArtwork]);
 
-  const updateDj = (s: DJSettings) => {
+  const updateDj = useCallback((s: DJSettings) => {
     setDj(s);
     engine.setDJ(s);
     patchState({ dj: s });
-  };
-  const updateFx = (s: FxSettings) => {
+  }, [engine]);
+  const updateFx = useCallback((s: FxSettings) => {
     setFxState(s);
     engine.setFx(s);
     patchState({ fx: s });
-  };
-  const toggleHaptics = (on: boolean) => {
+  }, [engine]);
+  const toggleHaptics = useCallback((on: boolean) => {
     setHapticsOn(on);
     patchState({ musicHaptics: on });
-  };
+  }, []);
 
   const handleCheckUpdate = useCallback(async () => {
     const info = await checkForUpdate(true);
@@ -366,10 +376,11 @@ function Root() {
 
   const handleSaveTrack = useCallback(
     (updated: TrackFile) => {
+      invalidateArtworkCache(updated.id);
       libRef.current.set(updated.id, updated);
       engine.patchTracks([updated]);
       saveCachedTracks([...libRef.current.values()]).catch(() => {});
-      bpmService.registerTags([updated]);
+      bpmService.updateTag(updated);
     },
     [engine]
   );
@@ -522,6 +533,31 @@ function Root() {
     }
   }, [track, bpm]);
 
+  const handleSortChange = useCallback((sort: Parameters<typeof engine.setFilter>[0]['sort']) => {
+    engine.setFilter({ sort });
+  }, [engine]);
+  const handleResetCustomReorder = useCallback(() => engine.resetCustomReorder(), [engine]);
+  const handlePlayQueue = useCallback((i: number, t?: TrackFile) => (t ? engine.playTrack(t) : engine.playIndex(i)), [engine]);
+  const handlePlayTrackWithSeek = useCallback((t: TrackFile, seekTime?: number) => engine.playTrack(t, seekTime), [engine]);
+  const handleMoveQueue = useCallback((a: number, b: number) => engine.moveQueueItem(a, b), [engine]);
+  const handleEnqueueNext = useCallback((t: TrackFile) => engine.enqueueNextTrack(t.id), [engine]);
+  const handleRefresh = useCallback(async () => { await rescan(); }, [rescan]);
+  const handleGestureActiveChange = useCallback((active: boolean) => setSheetScrollEnabled(!active), []);
+  const handleSelectUpcoming = useCallback((qi: number) => engine.playIndex(qi), [engine]);
+  const handlePlayTopTracks = useCallback((topTracks: TrackFile[], index: number) => engine.playTopTracks(topTracks, index), [engine]);
+  const handleOpenSettings = useCallback(() => setShowSettings(true), []);
+  const handleCloseSettings = useCallback(() => setShowSettings(false), []);
+  const handleOpenTagEditor = useCallback(() => setShowTagEditor(true), []);
+  const handleCloseTagEditor = useCallback(() => setShowTagEditor(false), []);
+
+  const { sheetScale, sheetOpacity } = useMemo(
+    () => ({
+      sheetScale: progress.interpolate({ inputRange: [0, 1], outputRange: [1, 0.95] }),
+      sheetOpacity: progress.interpolate({ inputRange: [0, 1], outputRange: [1, 0] }),
+    }),
+    [progress]
+  );
+
   if (!ready) {
     return (
       <View style={styles.loading}>
@@ -532,8 +568,6 @@ function Root() {
     );
   }
 
-  const sheetScale = progress.interpolate({ inputRange: [0, 1], outputRange: [1, 0.95] });
-  const sheetOpacity = progress.interpolate({ inputRange: [0, 1], outputRange: [1, 0] });
   const bottomPad = m.miniArea + 12;
 
   return (
@@ -566,7 +600,7 @@ function Root() {
             searchQuery={search}
             onSearchChange={setSearch}
             sortMode={state.sort}
-            onSortChange={(m) => engine.setFilter({ sort: m })}
+            onSortChange={handleSortChange}
             searchLyrics={searchLyrics}
             onSearchLyricsChange={setSearchLyrics}
             onlyWithLyrics={onlyWithLyrics}
@@ -575,18 +609,16 @@ function Root() {
             onOnlyWithArtworkChange={setOnlyWithArtwork}
             pinned={state.pinned}
             customReordered={state.customReordered}
-            onResetCustomReorder={() => engine.resetCustomReorder()}
-            onPlay={(i, track) => (track ? engine.playTrack(track) : engine.playIndex(i))}
-            onPlayTrackWithSeek={(track, seekTime) => engine.playTrack(track, seekTime)}
-            onMove={(a, b) => engine.moveQueueItem(a, b)}
-            onEnqueueNext={(t) => engine.enqueueNextTrack(t.id)}
-            onRefresh={async () => {
-              await rescan();
-            }}
+            onResetCustomReorder={handleResetCustomReorder}
+            onPlay={handlePlayQueue}
+            onPlayTrackWithSeek={handlePlayTrackWithSeek}
+            onMove={handleMoveQueue}
+            onEnqueueNext={handleEnqueueNext}
+            onRefresh={handleRefresh}
             onDeleteTrack={handleDeleteTrack}
             bottomPad={bottomPad}
             scrollToCurrentTrigger={scrollToCurrentTrigger}
-            onGestureActiveChange={(active) => setSheetScrollEnabled(!active)}
+            onGestureActiveChange={handleGestureActiveChange}
           />
           <UpcomingQueueView
             queue={state.queue}
@@ -596,10 +628,11 @@ function Root() {
             repeat={state.repeat}
             upNextCount={state.upNextCount}
             activeFilterLabel={state.activeFilterLabel}
-            onSelectTrack={(qi) => engine.playIndex(qi)}
-            onEnqueueNext={(t) => engine.enqueueNextTrack(t.id)}
+            onSelectTrack={handleSelectUpcoming}
+            onEnqueueNext={handleEnqueueNext}
+            onMove={handleMoveQueue}
             onClearFilter={handleClearFilter}
-            onGestureActiveChange={(active) => setSheetScrollEnabled(!active)}
+            onGestureActiveChange={handleGestureActiveChange}
             bottomPad={bottomPad}
           />
           <LyricsView
@@ -613,11 +646,11 @@ function Root() {
           />
           <StatsView
             tracks={allTracks}
-            onPlayTopTracks={(topTracks, index) => engine.playTopTracks(topTracks, index)}
+            onPlayTopTracks={handlePlayTopTracks}
             onArtistPress={onArtistPress}
             bottomPad={bottomPad}
             visible={!expanded && sheet === 'stats'}
-            onRowActiveChange={(active) => setSheetScrollEnabled(!active)}
+            onRowActiveChange={handleGestureActiveChange}
           />
         </SheetPanel>
       </Animated.View>
@@ -630,10 +663,10 @@ function Root() {
         expanded={expanded}
         onSettle={settle}
         onOpenSheet={openSheet}
-        onOpenSettings={() => setShowSettings(true)}
+        onOpenSettings={handleOpenSettings}
         onArtistPress={onArtistPress}
         onEditBpm={editBpm}
-        onEditTags={() => setShowTagEditor(true)}
+        onEditTags={handleOpenTagEditor}
         onShareTrack={handleShareTrack}
         onClearFilter={handleClearFilter}
         bpm={bpm}
@@ -645,7 +678,7 @@ function Root() {
         visible={showTagEditor}
         track={track}
         onSave={handleSaveTrack}
-        onClose={() => setShowTagEditor(false)}
+        onClose={handleCloseTagEditor}
       />
 
       <SettingsModal
@@ -658,7 +691,7 @@ function Root() {
         fxActive={engine.fxActive}
         musicHaptics={hapticsOn}
         onToggleHaptics={toggleHaptics}
-        onClose={() => setShowSettings(false)}
+        onClose={handleCloseSettings}
         trackCount={libCount}
         onRescan={rescan}
         updateInfo={updateInfo}

@@ -47,11 +47,11 @@ class SampleBus {
     } catch {
       /* семплирование недоступно */
     }
-    if (!this.retry) {
+    if (!p.isFx && !this.retry) {
       this.lastEventAt = Date.now();
       this.retry = setInterval(() => {
         // нет семплов дольше 1.5 с, хотя слушатели есть — перезапускаем семплирование
-        if (this.listeners.size > 0 && this.player && Date.now() - this.lastEventAt > 1500) {
+        if (this.listeners.size > 0 && this.player && !this.player.isFx && Date.now() - this.lastEventAt > 1500) {
           this.lastEventAt = Date.now();
           try {
             this.player.setAudioSamplingEnabled(false);
@@ -69,6 +69,8 @@ class SampleBus {
   private detach() {
     if (this.retry) clearInterval(this.retry);
     this.retry = null;
+    if (this.refreshTimer) clearTimeout(this.refreshTimer);
+    this.refreshTimer = null;
     try {
       this.sub?.remove();
       this.player?.setAudioSamplingEnabled(false);

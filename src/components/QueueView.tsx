@@ -147,6 +147,7 @@ const QueueRow = React.memo(function QueueRow(p: RowProps) {
   const handlePan = useRef(
     PanResponder.create({
       onStartShouldSetPanResponder: () => cb.current.canDrag,
+      onStartShouldSetPanResponderCapture: () => cb.current.canDrag,
       onMoveShouldSetPanResponder: (_, g) =>
         cb.current.canDrag && (Math.abs(g.dy) > 2 || (cb.current.canPlayNext && g.dx < -3)),
       onPanResponderTerminationRequest: () => false,
@@ -576,12 +577,7 @@ interface DragState {
   id: string;
 }
 
-interface DropletFlight {
-  track: TrackFile;
-  id: string;
-}
-
-export const QueueView: React.FC<Props> = ({
+export const QueueView: React.FC<Props> = React.memo(({
   tracks,
   allTracks,
   currentIndex,
@@ -621,28 +617,20 @@ export const QueueView: React.FC<Props> = ({
   const guardUntil = useRef(0);
   const [refreshing, setRefreshing] = useState(false);
   const [drag, setDrag] = useState<DragState | null>(null);
-  const [droplet, setDroplet] = useState<DropletFlight | null>(null);
   const [showFilterMenu, setShowFilterMenu] = useState(false);
   const [showLyricsSearch, setShowLyricsSearch] = useState(false);
-
-  // Анимационные параметры «капли» при свайпе трека в следующие
-  const dropY = useRef(new Animated.Value(0)).current;
-  const dropX = useRef(new Animated.Value(0)).current;
-  const dropScaleX = useRef(new Animated.Value(1)).current;
-  const dropScaleY = useRef(new Animated.Value(1)).current;
-  const dropSplash = useRef(new Animated.Value(0)).current;
 
   // Локальная копия очереди: перестановка и сброс сдвигов применяются одним обновлением
   const [localTracks, setLocalTracks] = useState(tracks);
   useEffect(() => {
-    if (drag || droplet) return;
+    if (drag) return;
     const wait = guardUntil.current - Date.now();
     if (wait > 0) {
       const t = setTimeout(() => setLocalTracks(tracks), wait + 20);
       return () => clearTimeout(t);
     }
     setLocalTracks(tracks);
-  }, [tracks, drag, droplet]);
+  }, [tracks, drag]);
 
   const sortActive = sortMode !== 'default';
   const filtering = searchQuery.trim().length > 0 || sortActive || searchLyrics || onlyWithLyrics || onlyWithArtwork;
@@ -1061,8 +1049,8 @@ export const QueueView: React.FC<Props> = ({
           isPast={isPast}
           canDrag={localTracks.length > 1}
           canPlayNext={canPlayNext}
-          hidden={drag?.id === item.track.id || droplet?.id === item.track.id}
-          hasActiveDrag={drag !== null || droplet !== null}
+          hidden={drag?.id === item.track.id}
+          hasActiveDrag={drag !== null}
           onPlay={playAt}
           onDragStart={onDragStart}
           onDragMove={onDragMove}
@@ -1075,7 +1063,6 @@ export const QueueView: React.FC<Props> = ({
     },
     [
       drag,
-      droplet,
       currentTrackId,
       currentIndex,
       currentTrackIndex,
@@ -1153,14 +1140,17 @@ export const QueueView: React.FC<Props> = ({
             showsHorizontalScrollIndicator={false}
             contentContainerStyle={styles.activeFiltersRow}
             style={styles.activeFiltersScroll}
+            onScrollBeginDrag={() => onGestureActiveChange?.(true)}
+            onScrollEndDrag={() => onGestureActiveChange?.(false)}
+            onMomentumScrollEnd={() => onGestureActiveChange?.(false)}
           >
             {sortActive && (
               <PressableScale
                 onPress={() => {
-                  Haptics.selectionAsync();
                   LayoutAnimation.configureNext(LayoutAnimation.Presets.easeInEaseOut);
                   onSortChange('default');
                 }}
+                haptic="selection"
                 scaleTo={0.94}
               >
                 <View style={styles.activeFilterChip}>
@@ -1173,10 +1163,10 @@ export const QueueView: React.FC<Props> = ({
             {onlyWithLyrics && (
               <PressableScale
                 onPress={() => {
-                  Haptics.selectionAsync();
                   LayoutAnimation.configureNext(LayoutAnimation.Presets.easeInEaseOut);
                   onOnlyWithLyricsChange?.(false);
                 }}
+                haptic="selection"
                 scaleTo={0.94}
               >
                 <View style={styles.activeFilterChip}>
@@ -1189,10 +1179,10 @@ export const QueueView: React.FC<Props> = ({
             {onlyWithArtwork && (
               <PressableScale
                 onPress={() => {
-                  Haptics.selectionAsync();
                   LayoutAnimation.configureNext(LayoutAnimation.Presets.easeInEaseOut);
                   onOnlyWithArtworkChange?.(false);
                 }}
+                haptic="selection"
                 scaleTo={0.94}
               >
                 <View style={styles.activeFilterChip}>
@@ -1205,10 +1195,10 @@ export const QueueView: React.FC<Props> = ({
             {searchLyrics && (
               <PressableScale
                 onPress={() => {
-                  Haptics.selectionAsync();
                   LayoutAnimation.configureNext(LayoutAnimation.Presets.easeInEaseOut);
                   onSearchLyricsChange?.(false);
                 }}
+                haptic="selection"
                 scaleTo={0.94}
               >
                 <View style={styles.activeFilterChip}>
@@ -1219,7 +1209,7 @@ export const QueueView: React.FC<Props> = ({
               </PressableScale>
             )}
             {customReordered && (
-              <PressableScale onPress={handleResetReorder} scaleTo={0.94}>
+              <PressableScale onPress={handleResetReorder} haptic="selection" scaleTo={0.94}>
                 <View style={styles.activeFilterChip}>
                   <Ionicons name="refresh" size={12} color={colors.accent} />
                   <Text style={styles.activeFilterChipText}>Сбросить порядок</Text>
@@ -1246,10 +1236,10 @@ export const QueueView: React.FC<Props> = ({
             data={data}
             keyExtractor={(i) => i.track.id}
             renderItem={renderItem}
-            extraData={drag ?? droplet}
-            getItemLayout={(_, i) => ({ length: ROW_H, offset: ROW_H * i, index: i })}
+            extraData={drag}
+            getItemLayout={(_, i) => ({ length: ROW_H, offset: LIST_TOP + ROW_H * i, index: i })}
             onScrollToIndexFailed={(info) => {
-              const offset = Math.max(0, info.index * ROW_H);
+              const offset = Math.max(0, LIST_TOP + info.index * ROW_H);
               listRef.current?.scrollToOffset({ offset, animated: false });
               setTimeout(() => {
                 if (listRef.current) {
@@ -1261,7 +1251,7 @@ export const QueueView: React.FC<Props> = ({
                 }
               }, 60);
             }}
-            scrollEnabled={!drag && !droplet}
+            scrollEnabled={!drag}
             initialNumToRender={16}
             windowSize={7}
             maxToRenderPerBatch={12}
@@ -1332,44 +1322,13 @@ export const QueueView: React.FC<Props> = ({
             </Glass>
           </Animated.View>
         )}
-        {droplet && (
-          <Animated.View
-            pointerEvents="none"
-            style={[
-              styles.overlayRow,
-              {
-                transform: [
-                  { translateY: dropY },
-                  { translateX: dropX },
-                  { scaleX: dropScaleX },
-                  { scaleY: dropScaleY },
-                ],
-              },
-            ]}
-          >
-            <Glass radius={ROW_H / 2} intensity={58} style={styles.overlayGlass}>
-              <View style={styles.rowMain}>
-                <RowContent
-                  track={droplet.track}
-                  isCurrent={droplet.track.id === currentTrackId}
-                  isPlaying={isPlaying}
-                  isPast={false}
-                />
-              </View>
-              <View style={styles.dropletBadge}>
-                <Ionicons name="arrow-up" size={16} color={colors.onAccent} />
-                <Text style={styles.dropletBadgeText}>Следующим</Text>
-              </View>
-            </Glass>
-          </Animated.View>
-        )}
         <LinearGradient
           pointerEvents="none"
           colors={['rgba(8,8,8,0)', 'rgba(8,8,8,0.85)']}
           style={[styles.fadeBottom, { height: Math.min(bottomPad, 96) }]}
         />
         {/* ползунок быстрой прокрутки: тянем вдоль правого края — список едет до самого последнего трека */}
-        {scrollable && !drag && !droplet && (
+        {scrollable && !drag && (
           <>
             <Animated.View pointerEvents="none" style={[styles.thumb, { opacity: thumbOpacity, transform: [{ translateY: thumbY }] }]} />
             <View style={[styles.scrollStrip, { height: Math.max(0, listH - bottomPad + 8) }]} {...scrollerPan.panHandlers} />
@@ -1407,7 +1366,7 @@ export const QueueView: React.FC<Props> = ({
       />
     </View>
   );
-};
+});
 
 function plural(n: number) {
   const a = n % 10;
@@ -1447,7 +1406,7 @@ const styles = StyleSheet.create({
     shadowRadius: 24,
     elevation: 12,
   },
-  menuGlass: { borderWidth: 1, borderColor: 'rgba(255, 255, 255, 0.16)' },
+  menuGlass: {},
   filterInner: { padding: 8, gap: 3 },
   filterOption: { flexDirection: 'row', alignItems: 'center', paddingVertical: 11, paddingHorizontal: 14, borderRadius: 999, gap: 10 },
   filterOptionActive: { backgroundColor: colors.accent },
@@ -1490,25 +1449,8 @@ const styles = StyleSheet.create({
     justifyContent: 'center',
   },
   toggleBoxActive: {
-    borderColor: '#080808',
-    backgroundColor: '#080808',
-  },
-  lyricsPill: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 4,
-    paddingVertical: 4,
-    paddingHorizontal: 9,
-    borderRadius: 999,
-    backgroundColor: 'rgba(255, 255, 255, 0.12)',
-    borderWidth: StyleSheet.hairlineWidth,
-    borderColor: 'rgba(255, 255, 255, 0.25)',
-  },
-  lyricsPillText: {
-    ...type.caption,
-    fontSize: 11,
-    color: colors.text,
-    fontWeight: '700',
+    borderColor: colors.onAccent,
+    backgroundColor: colors.onAccent,
   },
   metaRow: { flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', marginTop: 10, paddingHorizontal: 4, minHeight: 28 },
   activeFiltersScroll: {
@@ -1538,17 +1480,6 @@ const styles = StyleSheet.create({
     color: colors.text,
     fontWeight: '600',
   },
-  metaRight: { flexDirection: 'row', alignItems: 'center', gap: 6, flexShrink: 1 },
-  activePill: {
-    paddingVertical: 5,
-    paddingHorizontal: 12,
-    borderRadius: 999,
-    backgroundColor: 'rgba(255,255,255,0.1)',
-    borderWidth: StyleSheet.hairlineWidth,
-    borderColor: 'rgba(255,255,255,0.2)',
-    flexShrink: 1,
-  },
-  activePillText: { ...type.caption, fontSize: 12, color: colors.text, fontWeight: '600' },
   resetBtn: {
     flexDirection: 'row',
     alignItems: 'center',
@@ -1619,56 +1550,6 @@ const styles = StyleSheet.create({
     alignItems: 'center',
     paddingHorizontal: 10,
   },
-  dropletOverlayRow: {
-    position: 'absolute',
-    left: 16,
-    right: 16,
-    top: 0,
-    height: ROW_H,
-    flexDirection: 'row',
-    alignItems: 'center',
-    paddingHorizontal: 10,
-    borderRadius: ROW_H / 2,
-    borderTopRightRadius: 14,
-    borderBottomRightRadius: ROW_H / 2,
-    borderWidth: 1.5,
-    backgroundColor: 'rgba(46,46,52,0.97)',
-    borderColor: 'rgba(255,255,255,0.45)',
-    shadowColor: '#FFFFFF',
-    shadowOffset: { width: 0, height: 8 },
-    shadowOpacity: 0.25,
-    shadowRadius: 18,
-    elevation: 16,
-    zIndex: 55,
-  },
-  dropletSplashGlow: {
-    position: 'absolute',
-    top: 0,
-    left: 0,
-    right: 0,
-    bottom: 0,
-    borderRadius: ROW_H / 2,
-    borderWidth: 2,
-    borderColor: colors.accent,
-    backgroundColor: 'rgba(255,255,255,0.12)',
-  },
-  dropletBadge: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 4,
-    paddingVertical: 6,
-    paddingHorizontal: 10,
-    borderRadius: 18,
-    borderTopLeftRadius: 5,
-    backgroundColor: colors.accent,
-    marginRight: 4,
-  },
-  dropletBadgeText: {
-    ...type.caption,
-    fontSize: 11,
-    color: colors.onAccent,
-    fontWeight: '800',
-  },
   thumb: { position: 'absolute', top: 0, right: 5, width: 5, height: THUMB_H, borderRadius: 3, backgroundColor: 'rgba(255,255,255,0.55)', zIndex: 15 },
   scrollStrip: { position: 'absolute', top: 0, right: 0, width: STRIP_W, zIndex: 16 },
   bubble: {
@@ -1702,7 +1583,6 @@ const styles = StyleSheet.create({
     width: 34,
     height: 34,
     borderRadius: 17,
-    borderTopLeftRadius: 5,
     backgroundColor: colors.accent,
   },
   handleIconWrap: {

@@ -8,7 +8,7 @@ final class FxExporter {
     speed: Double,
     reverbAmount: Double,
     spatial8d: Bool,
-    completion: @escaping (Result<String, Error>) -> Void
+    completion: @escaping @Sendable (Result<String, Error>) -> Void
   ) {
     DispatchQueue.global(qos: .userInitiated).async {
       do {
@@ -97,9 +97,20 @@ final class FxExporter {
         let outURL = FileManager.default.temporaryDirectory.appendingPathComponent(fileName)
         try? FileManager.default.removeItem(at: outURL)
 
+        var succeeded = false
+        defer {
+          player.stop()
+          engine.stop()
+          if !succeeded {
+            try? FileManager.default.removeItem(at: outURL)
+          }
+        }
+
+        // AAC кодировщик iOS поддерживает до 48 кГц (96/192 кГц FLAC иначе падает при создании AVAudioFile)
+        let aacSampleRate = min(sampleRate, 48000.0)
         let outSettings: [String: Any] = [
           AVFormatIDKey: kAudioFormatMPEG4AAC,
-          AVSampleRateKey: sampleRate,
+          AVSampleRateKey: aacSampleRate,
           AVNumberOfChannelsKey: channels,
           AVEncoderBitRateKey: 256_000,
         ]
@@ -115,6 +126,7 @@ final class FxExporter {
         var renderedFrames: AVAudioFramePosition = 0
         var angle: Double = 0
         var insufficientRetries = 0
+        var contextRetries = 0
         var renderDone = false
 
         while renderedFrames < targetTotalFrames && !renderDone {
@@ -130,6 +142,7 @@ final class FxExporter {
           switch status {
           case .success:
             insufficientRetries = 0
+            contextRetries = 0
             try outFile?.write(from: buffer)
             renderedFrames += AVAudioFramePosition(buffer.frameLength)
           case .insufficientDataFromInputNode:
@@ -140,6 +153,10 @@ final class FxExporter {
               Thread.sleep(forTimeInterval: 0.002)
             }
           case .cannotDoInCurrentContext:
+            contextRetries += 1
+            if contextRetries > 200 {
+              throw NSError(domain: "WoufyFX", code: 503, userInfo: [NSLocalizedDescriptionKey: "Таймаут офлайн-рендеринга эффекта"])
+            }
             Thread.sleep(forTimeInterval: 0.002)
           case .error:
             throw NSError(domain: "WoufyFX", code: 500, userInfo: [NSLocalizedDescriptionKey: "Ошибка рендеринга эффекта"])
@@ -148,9 +165,8 @@ final class FxExporter {
           }
         }
 
-        player.stop()
-        engine.stop()
         outFile = nil
+        succeeded = true
         completion(.success(outURL.absoluteString))
       } catch {
         completion(.failure(error))

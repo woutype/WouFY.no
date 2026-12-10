@@ -1,11 +1,11 @@
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { Animated, Easing, PanResponder, Pressable, StyleSheet, Text, View } from 'react-native';
 import { Ionicons } from '@expo/vector-icons';
 import * as Haptics from 'expo-haptics';
 import { AudioEngine, EngineState } from '../services/audioEngine';
 import { TrackFile } from '../types';
 import { Metrics } from '../layout';
-import { colors, radius, type } from '../theme';
+import { colors, formatTime, type } from '../theme';
 import { CoverArt, FullCover, Glass, IconButton, PressableScale } from './ui';
 import { ArtworkCarousel } from './ArtworkCarousel';
 import { PlayerControls } from './PlayerControls';
@@ -36,13 +36,6 @@ interface Props {
 
 const clamp = (v: number, lo: number, hi: number) => Math.min(hi, Math.max(lo, v));
 
-const fmtSec = (sec: number) => {
-  if (!sec || isNaN(sec) || sec < 0) return '0:00';
-  const mins = Math.floor(sec / 60);
-  const secs = Math.floor(sec % 60);
-  return `${mins}:${secs < 10 ? '0' : ''}${secs}`;
-};
-
 // Блок по центру мини-плеера: название, время, исполнитель и таймлайн ПОД текстом
 const MiniTrackCenter: React.FC<{
   track?: TrackFile;
@@ -59,7 +52,7 @@ const MiniTrackCenter: React.FC<{
           {track?.title ?? 'Нет треков'}
         </Text>
         <Text style={styles.miniTime}>
-          {fmtSec(pos)} / {fmtSec(duration)}
+          {formatTime(pos)} / {formatTime(duration)}
         </Text>
       </View>
       <Text style={styles.miniArtist} numberOfLines={1}>
@@ -78,7 +71,7 @@ const MiniTrackCenter: React.FC<{
  * верх карточки едет за пальцем, капсула мини-плеера растворяется в полный экран,
  * миниатюра обложки вырастает в большую обложку (shared-element morph).
  */
-export const NowPlayingCard: React.FC<Props> = ({
+export const NowPlayingCard: React.FC<Props> = React.memo(({
   engine,
   state,
   m,
@@ -121,11 +114,11 @@ export const NowPlayingCard: React.FC<Props> = ({
     }
   }, [expanded, showFlipQueue, flipAnim]);
 
-  const frontRotateX = flipAnim.interpolate({
+  const frontRotateY = flipAnim.interpolate({
     inputRange: [0, 1],
     outputRange: ['0deg', '180deg'],
   });
-  const backRotateX = flipAnim.interpolate({
+  const backRotateY = flipAnim.interpolate({
     inputRange: [0, 1],
     outputRange: ['180deg', '360deg'],
   });
@@ -380,31 +373,39 @@ export const NowPlayingCard: React.FC<Props> = ({
   const topPan = useRef(makePan((dx, dy) => dy > 6 && Math.abs(dy) > Math.abs(dx))).current;
 
   /* ───────── интерполяции ───────── */
-  const cardY = e.interpolate({ inputRange: [0, 1], outputRange: [m.collapsedTop, 0] });
-  const bgOpacity = e.interpolate({ inputRange: [0, 0.3], outputRange: [0, 1], extrapolate: 'clamp' });
-  const miniOpacity = e.interpolate({ inputRange: [0, 0.22], outputRange: [1, 0], extrapolate: 'clamp' });
-  const fullOpacity = e.interpolate({ inputRange: [0.55, 1], outputRange: [0, 1], extrapolate: 'clamp' });
-  const heroOpacity = e.interpolate({ inputRange: [0, 0.94, 1], outputRange: [1, 1, 0], extrapolate: 'clamp' });
-  const carouselOpacity = e.interpolate({ inputRange: [0, 0.94, 1], outputRange: [0, 0, 1], extrapolate: 'clamp' });
-
-  // Вращается в мини-плеере, выпрямляется при раскрытии
-  const spinFactor = e.interpolate({ inputRange: [0, 0.35, 1], outputRange: [1, 0, 0], extrapolate: 'clamp' });
-  const spinAngle = Animated.multiply(rotAnim, spinFactor).interpolate({
-    inputRange: [0, 1],
-    outputRange: ['0deg', '360deg'],
-  });
-
-  // Круглая форма в мини-плеере (m.cover / 2) плавно превращается в 28px скругление в большом
-  const heroRadius = e.interpolate({
-    inputRange: [0, 1],
-    outputRange: [m.cover / 2, 28],
-  });
-
-  const miniCx = m.miniMargin + 8 + m.thumb / 2;
-  const miniCy = 8 + m.miniH / 2;
-  const heroX = e.interpolate({ inputRange: [0, 1], outputRange: [miniCx - m.W / 2, 0] });
-  const heroY = e.interpolate({ inputRange: [0, 1], outputRange: [miniCy - (m.coverTop + m.cover / 2), 0] });
-  const heroScale = e.interpolate({ inputRange: [0, 1], outputRange: [m.thumb / m.cover, 1] });
+  const {
+    cardY,
+    bgOpacity,
+    miniOpacity,
+    fullOpacity,
+    heroOpacity,
+    carouselOpacity,
+    spinAngle,
+    heroRadius,
+    heroX,
+    heroY,
+    heroScale,
+  } = useMemo(() => {
+    const spinFactor = e.interpolate({ inputRange: [0, 0.35, 1], outputRange: [1, 0, 0], extrapolate: 'clamp' });
+    const miniCx = m.miniMargin + 8 + m.thumb / 2;
+    const miniCy = 8 + m.miniH / 2;
+    return {
+      cardY: e.interpolate({ inputRange: [0, 1], outputRange: [m.collapsedTop, 0] }),
+      bgOpacity: e.interpolate({ inputRange: [0, 0.3], outputRange: [0, 1], extrapolate: 'clamp' }),
+      miniOpacity: e.interpolate({ inputRange: [0, 0.22], outputRange: [1, 0], extrapolate: 'clamp' }),
+      fullOpacity: e.interpolate({ inputRange: [0.55, 1], outputRange: [0, 1], extrapolate: 'clamp' }),
+      heroOpacity: e.interpolate({ inputRange: [0, 0.94, 1], outputRange: [1, 1, 0], extrapolate: 'clamp' }),
+      carouselOpacity: e.interpolate({ inputRange: [0, 0.94, 1], outputRange: [0, 0, 1], extrapolate: 'clamp' }),
+      spinAngle: Animated.multiply(rotAnim, spinFactor).interpolate({
+        inputRange: [0, 1],
+        outputRange: ['0deg', '360deg'],
+      }),
+      heroRadius: e.interpolate({ inputRange: [0, 1], outputRange: [m.cover / 2, 28] }),
+      heroX: e.interpolate({ inputRange: [0, 1], outputRange: [miniCx - m.W / 2, 0] }),
+      heroY: e.interpolate({ inputRange: [0, 1], outputRange: [miniCy - (m.coverTop + m.cover / 2), 0] }),
+      heroScale: e.interpolate({ inputRange: [0, 1], outputRange: [m.thumb / m.cover, 1] }),
+    };
+  }, [e, rotAnim, m.collapsedTop, m.cover, m.coverTop, m.miniH, m.miniMargin, m.thumb, m.W]);
 
   return (
     <Animated.View
@@ -452,7 +453,7 @@ export const NowPlayingCard: React.FC<Props> = ({
         <View style={{ height: m.bottom }} />
       </Animated.View>
 
-      {/* Обложка-карусель + 3D-переворот на 180° по оси X в Очередь */}
+      {/* Обложка-карусель + 3D-переворот на 180° по оси Y в Очередь */}
       <Animated.View
         style={[
           styles.abs,
@@ -473,7 +474,7 @@ export const NowPlayingCard: React.FC<Props> = ({
             {
               opacity: frontFlipOpacity,
               backfaceVisibility: 'hidden',
-              transform: [{ perspective: 1000 }, { rotateX: frontRotateX }],
+              transform: [{ perspective: 1000 }, { rotateY: frontRotateY }],
             },
           ]}
           pointerEvents={expanded && !showFlipQueue ? 'auto' : 'none'}
@@ -511,7 +512,7 @@ export const NowPlayingCard: React.FC<Props> = ({
             {
               opacity: backFlipOpacity,
               backfaceVisibility: 'hidden',
-              transform: [{ perspective: 1000 }, { rotateX: backRotateX }],
+              transform: [{ perspective: 1000 }, { rotateY: backRotateY }],
             },
           ]}
           pointerEvents={expanded && showFlipQueue ? 'auto' : 'none'}
@@ -527,22 +528,25 @@ export const NowPlayingCard: React.FC<Props> = ({
                 <Ionicons name="close" size={16} color={colors.text} />
               </View>
             </Pressable>
-            <UpcomingQueueView
-              compact
-              queue={state.queue}
-              currentIndex={state.index}
-              isPlaying={state.isPlaying}
-              shuffle={state.shuffle}
-              repeat={state.repeat}
-              upNextCount={state.upNextCount}
-              activeFilterLabel={state.activeFilterLabel}
-              onSelectTrack={(qi) => {
-                engine.playIndex(qi);
-                setFlipped(false);
-              }}
-              onEnqueueNext={(t) => engine.enqueueNextTrack(t.id)}
-              onClearFilter={onClearFilter}
-            />
+            {showFlipQueue && (
+              <UpcomingQueueView
+                compact
+                queue={state.queue}
+                currentIndex={state.index}
+                isPlaying={state.isPlaying}
+                shuffle={state.shuffle}
+                repeat={state.repeat}
+                upNextCount={state.upNextCount}
+                activeFilterLabel={state.activeFilterLabel}
+                onSelectTrack={(qi) => {
+                  engine.playIndex(qi);
+                  setFlipped(false);
+                }}
+                onEnqueueNext={(t) => engine.enqueueNextTrack(t.id)}
+                onMove={(a, b) => engine.moveQueueItem(a, b)}
+                onClearFilter={onClearFilter}
+              />
+            )}
           </Glass>
         </Animated.View>
       </Animated.View>
@@ -633,7 +637,7 @@ export const NowPlayingCard: React.FC<Props> = ({
       </Animated.View>
     </Animated.View>
   );
-};
+});
 
 
 const styles = StyleSheet.create({
@@ -700,15 +704,13 @@ const styles = StyleSheet.create({
     width: 9,
     height: 9,
     borderRadius: 5,
-    backgroundColor: '#34C759',
+    backgroundColor: colors.success,
     borderWidth: 1.5,
-    borderColor: '#0A0A0B',
+    borderColor: colors.bg,
   },
   flipCard: {
     flex: 1,
     backgroundColor: 'rgba(18, 18, 22, 0.88)',
-    borderWidth: 1,
-    borderColor: 'rgba(255, 255, 255, 0.14)',
     overflow: 'hidden',
   },
   flipHeader: {
@@ -734,5 +736,3 @@ const styles = StyleSheet.create({
     marginLeft: 8,
   },
 });
-
-void radius;

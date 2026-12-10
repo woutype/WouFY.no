@@ -47,7 +47,7 @@ export interface MixPlan {
 
 const MAX_TEMPO_SHIFT = 1.35; // дальше «подгонять» бессмысленно: питч уезжает слишком сильно
 
-export function planMix(a: TrackTempo, b: TrackTempo, tempoEnabled: boolean): MixPlan {
+export function planMix(a: TrackTempo, b: TrackTempo, tempoEnabled: boolean, mashup = false): MixPlan {
   const base: MixPlan = {
     tempo: false,
     bpmA: a.bpm ?? 120,
@@ -86,7 +86,8 @@ export function planMix(a: TrackTempo, b: TrackTempo, tempoEnabled: boolean): Mi
     bpmA,
     targetBpm: target,
     factorB: best,
-    avgRateA: (1 + ratio) / 2,
+    // В мэшапе rateA = 1 на 0…0.65, smoothstep на 0.65…0.96, ratio на 0.96…1.0 → средний интеграл = 1 + 0.195 * (ratio - 1)
+    avgRateA: mashup ? 1 + 0.195 * (ratio - 1) : (1 + ratio) / 2,
   };
 
   if (a.grid && b.grid) {

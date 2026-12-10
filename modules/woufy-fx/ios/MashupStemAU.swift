@@ -19,11 +19,15 @@ private struct StemDSPState {
   var midR: Float = 0
 }
 
+private struct SendableDSPBox: @unchecked Sendable {
+  let ptr: UnsafeMutablePointer<StemDSPState>
+}
+
 /// Real-time AUv3 эффект для мэшап-склейки:
 ///  • vocalIsolate (0…1): вырезает низы (<220 Гц) и стерео-инструменты (Side), оставляя центральный голос (Mid 220 Гц–4.8 кГц).
 ///  • beatIsolate  (0…1): сохраняет 100% бочки/суб-баса (<220 Гц), хэты (>4.8 кГц) и стерео-инструменты (Side),
 ///    подавляя центральный вокал (Mid 220 Гц–4.8 кГц) на −24 дБ.
-final class MashupStemAU: AUAudioUnit {
+final class MashupStemAU: AUAudioUnit, @unchecked Sendable {
   static let componentDescription = AudioComponentDescription(
     componentType: kAudioUnitType_Effect,
     componentSubType: 0x6D736870, // 'mshp'
@@ -75,6 +79,7 @@ final class MashupStemAU: AUAudioUnit {
 
   override var inputBusses: AUAudioUnitBusArray { _inputBusses }
   override var outputBusses: AUAudioUnitBusArray { _outputBusses }
+  override var canProcessInPlace: Bool { true }
 
   func setMashupMode(vocalIsolate: Float, beatIsolate: Float) {
     dspState.pointee.vocalTarget = max(0, min(1, vocalIsolate))
@@ -95,8 +100,9 @@ final class MashupStemAU: AUAudioUnit {
   }
 
   override var internalRenderBlock: AUInternalRenderBlock {
-    let st = self.dspState
+    let box = SendableDSPBox(ptr: self.dspState)
     return { actionFlags, timestamp, frameCount, _, outputData, _, pullInputBlock in
+      let st = box.ptr
       guard let pull = pullInputBlock else { return kAudioUnitErr_NoConnection }
       var pullFlags = AudioUnitRenderActionFlags(rawValue: 0)
       let status = pull(&pullFlags, timestamp, frameCount, 0, outputData)
@@ -105,6 +111,16 @@ final class MashupStemAU: AUAudioUnit {
       let vTgt = st.pointee.vocalTarget
       let bTgt = st.pointee.beatTarget
       if vTgt < 0.001 && bTgt < 0.001 && st.pointee.vocalCur < 0.001 && st.pointee.beatCur < 0.001 {
+        if st.pointee.vocalCur != 0 || st.pointee.beatCur != 0 || st.pointee.lpL1 != 0 || st.pointee.lpR1 != 0 {
+          st.pointee.vocalCur = 0
+          st.pointee.beatCur = 0
+          st.pointee.lpL1 = 0
+          st.pointee.lpL2 = 0
+          st.pointee.lpR1 = 0
+          st.pointee.lpR2 = 0
+          st.pointee.midL = 0
+          st.pointee.midR = 0
+        }
         return noErr
       }
 

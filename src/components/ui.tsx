@@ -1,4 +1,4 @@
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   Animated,
   Image,
@@ -29,7 +29,7 @@ interface GlassProps {
 }
 
 /** Матовое стекло: лёгкое размытие + почти невидимая заливка + идеально плавная обводка без черных засечек на iOS */
-export const Glass: React.FC<GlassProps> = ({ style, radius: r = radius.lg, intensity = 36, children }) => (
+export const Glass: React.FC<GlassProps> = React.memo(({ style, radius: r = radius.lg, intensity = 36, children }) => (
   <View style={[{ borderRadius: r, overflow: 'hidden' }, style]}>
     {Platform.OS === 'ios' ? (
       <>
@@ -52,13 +52,13 @@ export const Glass: React.FC<GlassProps> = ({ style, radius: r = radius.lg, inte
         {
           borderRadius: r,
           borderWidth: 1,
-          borderColor: 'rgba(255, 255, 255, 0.14)',
+          borderColor: colors.strokeGlass,
         },
       ]}
     />
     {children}
   </View>
-);
+));
 
 /* ───────── Кнопка с мягкой пружиной ───────── */
 
@@ -74,7 +74,7 @@ interface PressableScaleProps {
   children?: React.ReactNode;
 }
 
-export const PressableScale: React.FC<PressableScaleProps> = ({
+export const PressableScale: React.FC<PressableScaleProps> = React.memo(({
   onPress,
   onLongPress,
   haptic = 'light',
@@ -89,16 +89,19 @@ export const PressableScale: React.FC<PressableScaleProps> = ({
   const to = (v: number) =>
     Animated.spring(scale, { toValue: v, useNativeDriver: true, ...springs.snappy }).start();
 
-  const flat = (StyleSheet.flatten(style) || {}) as Record<string, any>;
-  const pressableStyle: Record<string, any> = {};
-  if (flat.flex !== undefined) pressableStyle.flex = flat.flex;
-  if (flat.flexGrow !== undefined) pressableStyle.flexGrow = flat.flexGrow;
-  if (flat.flexShrink !== undefined) pressableStyle.flexShrink = flat.flexShrink;
-  if (flat.alignSelf !== undefined) pressableStyle.alignSelf = flat.alignSelf;
-  if (flat.width !== undefined) pressableStyle.width = flat.width;
-  if (flat.height !== undefined) pressableStyle.height = flat.height;
-  if (flat.minHeight !== undefined) pressableStyle.minHeight = flat.minHeight;
-  if (flat.maxHeight !== undefined) pressableStyle.maxHeight = flat.maxHeight;
+  const pressableStyle = useMemo(() => {
+    const flat = (StyleSheet.flatten(style) || {}) as Record<string, any>;
+    const out: Record<string, any> = {};
+    if (flat.flex !== undefined) out.flex = flat.flex;
+    if (flat.flexGrow !== undefined) out.flexGrow = flat.flexGrow;
+    if (flat.flexShrink !== undefined) out.flexShrink = flat.flexShrink;
+    if (flat.alignSelf !== undefined) out.alignSelf = flat.alignSelf;
+    if (flat.width !== undefined) out.width = flat.width;
+    if (flat.height !== undefined) out.height = flat.height;
+    if (flat.minHeight !== undefined) out.minHeight = flat.minHeight;
+    if (flat.maxHeight !== undefined) out.maxHeight = flat.maxHeight;
+    return out;
+  }, [style]);
 
   return (
     <Pressable
@@ -119,7 +122,7 @@ export const PressableScale: React.FC<PressableScaleProps> = ({
       <Animated.View style={[style, { transform: [{ scale }] }]}>{children}</Animated.View>
     </Pressable>
   );
-};
+});
 
 interface IconButtonProps {
   name: React.ComponentProps<typeof Ionicons>['name'];
@@ -132,7 +135,7 @@ interface IconButtonProps {
   haptic?: PressableScaleProps['haptic'];
 }
 
-export const IconButton: React.FC<IconButtonProps> = ({
+export const IconButton: React.FC<IconButtonProps> = React.memo(({
   name,
   onPress,
   size = 20,
@@ -151,8 +154,8 @@ export const IconButton: React.FC<IconButtonProps> = ({
             width: box,
             height: box,
             borderRadius: box / 2,
-            backgroundColor: active ? 'rgba(255, 255, 255, 0.16)' : 'rgba(255, 255, 255, 0.08)',
-            borderColor: active ? 'rgba(255, 255, 255, 0.32)' : 'rgba(255, 255, 255, 0.15)',
+            backgroundColor: active ? colors.glassPressed : colors.glassStrong,
+            borderColor: active ? colors.highlight : colors.strokeGlass,
           },
         ]}
       >
@@ -165,7 +168,7 @@ export const IconButton: React.FC<IconButtonProps> = ({
       </View>
     )}
   </PressableScale>
-);
+));
 
 /* ───────── Обложка ───────── */
 
@@ -176,7 +179,7 @@ interface CoverArtProps {
   style?: StyleProp<ViewStyle>;
 }
 
-export const CoverArt: React.FC<CoverArtProps> = ({ uri, size, radius: r = 24, style }) => {
+export const CoverArt: React.FC<CoverArtProps> = React.memo(({ uri, size, radius: r = 24, style }) => {
   const [failed, setFailed] = useState(false);
 
   useEffect(() => {
@@ -196,15 +199,15 @@ export const CoverArt: React.FC<CoverArtProps> = ({ uri, size, radius: r = 24, s
         />
       ) : (
         <View style={[styles.center, { backgroundColor: colors.bgElevated }]}>
-          <Ionicons name="musical-notes" size={Math.max(14, size * 0.26)} color="rgba(255,255,255,0.22)" />
+          <Ionicons name="musical-notes" size={Math.max(14, size * 0.26)} color={colors.highlight} />
         </View>
       )}
     </View>
   );
-};
+});
 
 /** Обложка главного экрана: мгновенно показывает миниатюру, поверх подгружает оригинал без сжатия */
-export const FullCover: React.FC<{ track?: TrackFile; size: number; radius?: number }> = ({ track, size, radius: r = 24 }) => {
+export const FullCover: React.FC<{ track?: TrackFile; size: number; radius?: number }> = React.memo(({ track, size, radius: r = 24 }) => {
   const full = useFullArtwork(track);
   const [fullFailed, setFullFailed] = useState(false);
 
@@ -227,14 +230,15 @@ export const FullCover: React.FC<{ track?: TrackFile; size: number; radius?: num
       ) : null}
     </View>
   );
-};
+});
 
 /* ───────── Фон из размытой обложки (с кросс-фейдом) ───────── */
 
-export const AmbientBackground: React.FC<{ uri?: string }> = ({ uri }) => {
+export const AmbientBackground: React.FC<{ uri?: string }> = React.memo(({ uri }) => {
   const [a, setA] = useState<string | undefined>(uri);
   const [b, setB] = useState<string | undefined>(undefined);
   const mix = useRef(new Animated.Value(0)).current;
+  const invMix = useMemo(() => mix.interpolate({ inputRange: [0, 1], outputRange: [1, 0] }), [mix]);
   const showingB = useRef(false);
 
   useEffect(() => {
@@ -278,13 +282,13 @@ export const AmbientBackground: React.FC<{ uri?: string }> = ({ uri }) => {
   return (
     <View style={StyleSheet.absoluteFill} pointerEvents="none">
       <View style={[StyleSheet.absoluteFill, { backgroundColor: colors.bg }]} />
-      {layer(a, mix.interpolate({ inputRange: [0, 1], outputRange: [1, 0] }))}
+      {layer(a, invMix)}
       {layer(b, mix)}
       {/* Тёмное покрывало — без градиента, просто однородная полупрозрачность */}
-      <View style={[StyleSheet.absoluteFill, { backgroundColor: 'rgba(8,8,8,0.72)' }]} />
+      <View style={[StyleSheet.absoluteFill, { backgroundColor: colors.scrim }]} />
     </View>
   );
-};
+});
 
 /* ───────── Скраббер (перемотка / громкость) ───────── */
 
@@ -305,10 +309,11 @@ interface ScrubberProps {
   relative?: boolean;
 }
 
-export const Scrubber: React.FC<ScrubberProps> = ({ value, max, onScrub, onCommit, onCancel, height = 6, disabled, relative = false }) => {
+export const Scrubber: React.FC<ScrubberProps> = React.memo(({ value, max, onScrub, onCommit, onCancel, height = 6, disabled, relative = false }) => {
   const [width, setWidth] = useState(1);
   const [dragValue, setDragValue] = useState<number | null>(null);
   const grow = useRef(new Animated.Value(0)).current;
+  const scaleY = useMemo(() => grow.interpolate({ inputRange: [0, 1], outputRange: [1, 1.7] }), [grow]);
   const w = useRef(1);
   const startRatio = useRef(0);
   const moved = useRef(false);
@@ -387,24 +392,20 @@ export const Scrubber: React.FC<ScrubberProps> = ({ value, max, onScrub, onCommi
           borderRadius: height,
           overflow: 'hidden',
           backgroundColor: 'rgba(255,255,255,0.18)',
-          transform: [{ scaleY: grow.interpolate({ inputRange: [0, 1], outputRange: [1, 1.7] }) }],
+          transform: [{ scaleY }],
         }}
       >
         <View style={{ height, width: width * ratio, backgroundColor: colors.text, borderRadius: height }} />
       </Animated.View>
     </View>
   );
-};
+});
 
 const styles = StyleSheet.create({
   glassButton: {
     alignItems: 'center',
     justifyContent: 'center',
     borderWidth: 1,
-  },
-  glassBorder: {
-    borderWidth: 1,
-    borderColor: colors.stroke,
   },
   center: { flex: 1, alignItems: 'center', justifyContent: 'center' },
   activeDot: {

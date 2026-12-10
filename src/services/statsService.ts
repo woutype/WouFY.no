@@ -73,46 +73,65 @@ class StatsService {
     this.listeners.forEach((l) => l());
   }
 
+  private loadPromise: Promise<void> | null = null;
+
   async load(): Promise<void> {
     if (this.loaded) return;
+    if (this.loadPromise) return this.loadPromise;
+    this.loadPromise = (async () => {
+      try {
+        await ensureDataDir();
+        const info = await FileSystem.getInfoAsync(STATS_FILE);
+        if (info.exists) {
+          const raw = await FileSystem.readAsStringAsync(STATS_FILE);
+          const parsed = JSON.parse(raw);
+          if (Array.isArray(parsed)) {
+            const dataDir = resolveDataDir();
+            const fromDisk = parsed.map((s: PlaySession) => {
+              const coverName = s.artworkUri ? s.artworkUri.split('/').pop() : undefined;
+              return {
+                ...s,
+                trackId: normalizeTrackId(s.trackId),
+                artworkUri: coverName ? `${dataDir}covers/${coverName}` : undefined,
+              };
+            });
+            // Сохраняем сессии, записанные до завершения чтения с диска
+            this.sessions = [...fromDisk, ...this.sessions];
+          }
+        }
+      } catch (e) {
+        console.warn('[StatsService] load failed:', e);
+      }
+      this.loaded = true;
+      this.notify();
+    })();
+    try {
+      await this.loadPromise;
+    } finally {
+      this.loadPromise = null;
+    }
+  }
+
+  private async writeNow(): Promise<void> {
+    if (this.saveTimer) {
+      clearTimeout(this.saveTimer);
+      this.saveTimer = null;
+    }
     try {
       await ensureDataDir();
-      const info = await FileSystem.getInfoAsync(STATS_FILE);
-      if (info.exists) {
-        const raw = await FileSystem.readAsStringAsync(STATS_FILE);
-        const parsed = JSON.parse(raw);
-        if (Array.isArray(parsed)) {
-          const dataDir = resolveDataDir();
-          this.sessions = parsed.map((s: PlaySession) => {
-            const coverName = s.artworkUri ? s.artworkUri.split('/').pop() : undefined;
-            return {
-              ...s,
-              trackId: normalizeTrackId(s.trackId),
-              artworkUri: coverName ? `${dataDir}covers/${coverName}` : undefined,
-            };
-          });
-        }
+      if (this.sessions.length > MAX_SESSIONS) {
+        this.sessions = this.sessions.slice(-MAX_SESSIONS);
       }
+      await FileSystem.writeAsStringAsync(STATS_FILE, JSON.stringify(this.sessions));
     } catch (e) {
-      console.warn('[StatsService] load failed:', e);
-      this.sessions = [];
+      console.warn('[StatsService] save failed:', e);
     }
-    this.loaded = true;
-    this.notify();
   }
 
   private scheduleSave(delay = 1200) {
     if (this.saveTimer) clearTimeout(this.saveTimer);
-    this.saveTimer = setTimeout(async () => {
-      try {
-        await ensureDataDir();
-        if (this.sessions.length > MAX_SESSIONS) {
-          this.sessions = this.sessions.slice(-MAX_SESSIONS);
-        }
-        await FileSystem.writeAsStringAsync(STATS_FILE, JSON.stringify(this.sessions));
-      } catch (e) {
-        console.warn('[StatsService] save failed:', e);
-      }
+    this.saveTimer = setTimeout(() => {
+      this.writeNow();
     }, delay);
   }
 
@@ -226,14 +245,39 @@ class StatsService {
     this.scheduleSave();
   }
 
-  /** Сохраняет накопленное, не обрывая играющий трек (сворачивание приложения) */
+  /** Сохраняет накопленное, не обрывая играющий трек и не дублируя playCount (сворачивание приложения) */
   checkpoint() {
     const cur = this.currentPlayStart;
-    if (!cur) return;
-    const { track, duration, prevPos } = cur;
-    this.finalizeCurrent(true);
-    this.onTrackStart(track, duration, prevPos);
-    this.scheduleSave(0);
+    if (!cur) {
+      void this.writeNow();
+      return;
+    }
+    const now = Date.now();
+    const listened = this.calcListened(cur);
+    if (listened >= (cur.resumeOf ? 0.5 : 2)) {
+      if (cur.resumeOf) {
+        cur.resumeOf.durationListened += Math.round(listened);
+        cur.resumeOf.timestamp = now;
+        Object.assign(cur.resumeOf, this.classify(cur.resumeOf.durationListened, cur.duration, cur.lastPos, true));
+      } else {
+        const s: PlaySession = {
+          trackId: cur.track.id,
+          artist: cur.track.artist,
+          title: cur.track.title,
+          album: cur.track.album,
+          artworkUri: cur.track.artworkUri,
+          timestamp: now,
+          durationListened: Math.round(listened),
+          ...this.classify(listened, cur.duration, cur.lastPos, true),
+        };
+        this.sessions.push(s);
+        cur.resumeOf = s;
+      }
+      this.lastSess = { s: cur.resumeOf, endPos: cur.prevPos };
+      cur.listened = 0;
+      this.notify();
+    }
+    void this.writeNow();
   }
 
   /**

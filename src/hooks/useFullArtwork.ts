@@ -11,7 +11,7 @@ export function useFullArtwork(track?: TrackFile): string | undefined {
   );
 
   useEffect(() => {
-    if (!track) return;
+    if (!track || syncUri) return;
     let alive = true;
     getFullArtwork(track).then((uri) => {
       if (alive && uri) setFull({ key, uri });
@@ -20,7 +20,7 @@ export function useFullArtwork(track?: TrackFile): string | undefined {
       alive = false;
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [key]);
+  }, [key, syncUri]);
 
   return (full && full.key === key ? full.uri : undefined) ?? syncUri;
 }

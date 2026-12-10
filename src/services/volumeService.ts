@@ -70,7 +70,7 @@ function getVM(): NativeVolumeManager | null {
         // Устанавливаем режим Playback (чтобы звук играл при аппаратном беззвучном переключателе)
         Promise.resolve(vm.enableInSilenceMode?.(true)).catch(() => {});
         // категорию сессии задаёт только audioService (doNotMix) — иначе пропадает экран блокировки/Dynamic Island
-        configureAudioSession(true);
+        configureAudioSession(false);
       } catch {
         /* необязательно */
       }
@@ -108,11 +108,12 @@ function setupNativeListener() {
     // сразу возвращаем категорию Playback и активную сессию
     Promise.resolve(VM.enableInSilenceMode?.(true)).catch(() => {});
     // addVolumeListener на iOS переключает категорию на Ambient — возвращаем «Playback / doNotMix».
-    // Делаем это дважды (сразу и чуть позже), чтобы гарантированно перебить нативный вызов библиотеки.
+    // Делаем это сразу и с короткой задержкой, чтобы гарантированно перебить нативный вызов библиотеки.
     configureAudioSession(true);
-    setTimeout(() => configureAudioSession(true), 400);
+    const reassertTimer = setTimeout(() => configureAudioSession(true), 400);
 
     removeNativeListener = () => {
+      clearTimeout(reassertTimer);
       try {
         if (typeof sub === 'function') sub();
         else sub?.remove?.();

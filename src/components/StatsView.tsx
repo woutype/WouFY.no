@@ -2,7 +2,7 @@ import React, { useMemo, useRef, useState, useSyncExternalStore } from 'react';
 import { Animated, FlatList, LayoutAnimation, PanResponder, Pressable, StyleSheet, Text, View, useWindowDimensions } from 'react-native';
 import { Ionicons } from '@expo/vector-icons';
 import * as Haptics from 'expo-haptics';
-import { statsService, StatsPeriod, TrackStatsSummary, ArtistStatsSummary } from '../services/statsService';
+import { statsService, StatsPeriod } from '../services/statsService';
 import { TrackFile } from '../types';
 import { colors, type } from '../theme';
 import { CoverArt, Glass, PressableScale } from './ui';
@@ -63,19 +63,22 @@ const SwipeableStatsRow: React.FC<{
   onPress: () => void;
   onActiveChange?: (active: boolean) => void;
   children: React.ReactNode;
-}> = ({ onReset, onPress, onActiveChange, children }) => {
+}> = React.memo(({ onReset, onPress, onActiveChange, children }) => {
   const panX = useRef(new Animated.Value(0)).current;
   const isOpen = useRef(false);
+  const cbRef = useRef({ onReset, onPress, onActiveChange });
+  cbRef.current = { onReset, onPress, onActiveChange };
 
   const close = () => {
     isOpen.current = false;
-    onActiveChange?.(false);
+    cbRef.current.onActiveChange?.(false);
     Animated.spring(panX, { toValue: 0, useNativeDriver: true, damping: 22, stiffness: 280, mass: 0.9 }).start();
   };
 
   const open = () => {
     isOpen.current = true;
-    onActiveChange?.(true);
+    // Освобождаем горизонтальный скролл SheetPanel после завершения жеста — чтобы открытая строка не блокировала вкладки
+    cbRef.current.onActiveChange?.(false);
     Animated.spring(panX, { toValue: -82, useNativeDriver: true, damping: 22, stiffness: 280, mass: 0.9 }).start();
   };
 
@@ -96,7 +99,7 @@ const SwipeableStatsRow: React.FC<{
       onPanResponderTerminationRequest: () => false,
       onPanResponderGrant: () => {
         panX.stopAnimation();
-        onActiveChange?.(true);
+        cbRef.current.onActiveChange?.(true);
       },
       onPanResponderMove: (_, g) => {
         const base = isOpen.current ? -82 : 0;
@@ -127,7 +130,7 @@ const SwipeableStatsRow: React.FC<{
     if (isOpen.current) {
       close();
     } else {
-      onPress();
+      cbRef.current.onPress();
     }
   };
 
@@ -135,21 +138,25 @@ const SwipeableStatsRow: React.FC<{
     Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success);
     LayoutAnimation.configureNext(LayoutAnimation.Presets.easeInEaseOut);
     close();
-    onReset();
+    cbRef.current.onReset();
   };
 
   // Кнопка удаления абсолютно невидима до начала свайпа (не просвечивает сквозь стекло)
-  const btnOpacity = panX.interpolate({
-    inputRange: [-82, -20, 0],
-    outputRange: [1, 0.4, 0],
-    extrapolate: 'clamp',
-  });
-
-  const btnScale = panX.interpolate({
-    inputRange: [-82, 0],
-    outputRange: [1, 0.75],
-    extrapolate: 'clamp',
-  });
+  const { btnOpacity, btnScale } = useMemo(
+    () => ({
+      btnOpacity: panX.interpolate({
+        inputRange: [-82, -20, 0],
+        outputRange: [1, 0.4, 0],
+        extrapolate: 'clamp',
+      }),
+      btnScale: panX.interpolate({
+        inputRange: [-82, 0],
+        outputRange: [1, 0.75],
+        extrapolate: 'clamp',
+      }),
+    }),
+    [panX]
+  );
 
   return (
     <View style={styles.swipeRowWrapper}>
@@ -163,7 +170,7 @@ const SwipeableStatsRow: React.FC<{
         ]}
       >
         <Pressable onPress={handleResetPress} style={styles.resetBtnAction}>
-          <Ionicons name="trash-outline" size={20} color="#FFFFFF" />
+          <Ionicons name="trash-outline" size={20} color={colors.text} />
           <Text style={styles.resetBtnText}>Сброс</Text>
         </Pressable>
       </Animated.View>
@@ -174,13 +181,14 @@ const SwipeableStatsRow: React.FC<{
       </Animated.View>
     </View>
   );
-};
+});
 
-export const StatsView: React.FC<Props> = ({
+export const StatsView: React.FC<Props> = React.memo(({
   tracks,
   onPlayTopTracks,
   onArtistPress,
   bottomPad,
+  visible = true,
   onRowActiveChange,
 }) => {
   const { width: screenWidth } = useWindowDimensions();
@@ -196,7 +204,6 @@ export const StatsView: React.FC<Props> = ({
 
   const handlePeriodSwitch = (target: StatsPeriod) => {
     if (target === period) return;
-    Haptics.selectionAsync();
     LayoutAnimation.configureNext(LayoutAnimation.Presets.easeInEaseOut);
     setPeriod(target);
     Animated.spring(periodAnim, {
@@ -204,30 +211,33 @@ export const StatsView: React.FC<Props> = ({
       damping: 24,
       stiffness: 280,
       mass: 0.8,
-      useNativeDriver: false,
+      useNativeDriver: true,
     }).start();
   };
 
   const handleTabSwitch = (target: 'tracks' | 'artists') => {
     if (target === activeTab) return;
-    Haptics.selectionAsync();
     setActiveTab(target);
     Animated.spring(tabAnim, {
       toValue: target === 'tracks' ? 0 : 1,
       damping: 24,
       stiffness: 280,
       mass: 0.8,
-      useNativeDriver: false,
+      useNativeDriver: true,
     }).start();
   };
 
-  // Реактивная подписка на обновления статистики в реальном времени
-  useSyncExternalStore(subscribeStats, () => statsService.version);
+  // Реактивная подписка на обновления статистики только когда вкладка видима (0 лишних ре-рендеров в фоне)
+  const lastVer = useRef(statsService.version);
+  const statsVer = useSyncExternalStore(subscribeStats, () => {
+    if (visible) lastVer.current = statsService.version;
+    return lastVer.current;
+  });
 
   const trackMap = useMemo(() => new Map(tracks.map((t) => [t.id, t])), [tracks]);
 
-  const rawTopTracks = useMemo(() => statsService.getTopTracks(period, 10), [period, statsService.version]);
-  const rawTopArtists = useMemo(() => statsService.getTopArtists(period, 10), [period, statsService.version]);
+  const rawTopTracks = useMemo(() => statsService.getTopTracks(period, 10), [period, statsVer]);
+  const rawTopArtists = useMemo(() => statsService.getTopArtists(period, 10), [period, statsVer]);
 
   // Разрешаем объекты треков для воспроизведения
   const resolvedTopTracks = useMemo(() => {
@@ -395,6 +405,9 @@ export const StatsView: React.FC<Props> = ({
             data={rawTopTracks}
             keyExtractor={(item) => item.trackId}
             style={{ flex: 1 }}
+            windowSize={7}
+            initialNumToRender={10}
+            maxToRenderPerBatch={10}
             contentContainerStyle={[styles.listContent, { paddingBottom: bottomPad + 30, flexGrow: 1 }]}
             showsVerticalScrollIndicator={false}
             ListHeaderComponent={
@@ -427,10 +440,7 @@ export const StatsView: React.FC<Props> = ({
                     {tracks.slice(0, 4).map((t, idx) => (
                       <PressableScale
                         key={t.id}
-                        onPress={() => {
-                          Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light);
-                          onPlayTopTracks([t], 0);
-                        }}
+                        onPress={() => onPlayTopTracks([t], 0)}
                         scaleTo={0.97}
                         haptic="light"
                         style={styles.cardMargin}
@@ -478,10 +488,10 @@ export const StatsView: React.FC<Props> = ({
                         </Text>
                       </View>
                       <View style={styles.statCol}>
-                        <Text style={styles.statPlays}>
+                        <Text style={styles.statPlays} numberOfLines={1}>
                           {item.playCount} {pluralPlays(item.playCount)}
                         </Text>
-                        <Text style={styles.statTime}>{fmtTrackTime(item.totalDuration)}</Text>
+                        <Text style={styles.statTime} numberOfLines={1}>{fmtTrackTime(item.totalDuration)}</Text>
                       </View>
                       <Ionicons name="play-circle" size={26} color={colors.accent} style={{ marginLeft: 8 }} />
                     </View>
@@ -513,6 +523,9 @@ export const StatsView: React.FC<Props> = ({
             data={rawTopArtists}
             keyExtractor={(item) => item.artist}
             style={{ flex: 1 }}
+            windowSize={7}
+            initialNumToRender={10}
+            maxToRenderPerBatch={10}
             contentContainerStyle={[styles.listContent, { paddingBottom: bottomPad + 30, flexGrow: 1 }]}
             showsVerticalScrollIndicator={false}
             ListEmptyComponent={
@@ -548,8 +561,8 @@ export const StatsView: React.FC<Props> = ({
                       </Text>
                     </View>
                     <View style={styles.statCol}>
-                      <Text style={styles.artistHoursBig}>{fmtHours(item.totalDuration)}</Text>
-                      <Text style={styles.artistHoursLabel}>всего времени</Text>
+                      <Text style={styles.artistHoursBig} numberOfLines={1}>{fmtHours(item.totalDuration)}</Text>
+                      <Text style={styles.artistHoursLabel} numberOfLines={1}>всего времени</Text>
                     </View>
                     <Ionicons name="chevron-forward" size={18} color={colors.text3} style={{ marginLeft: 4 }} />
                   </View>
@@ -561,7 +574,7 @@ export const StatsView: React.FC<Props> = ({
       </View>
     </View>
   );
-};
+});
 
 const styles = StyleSheet.create({
   container: {
@@ -702,12 +715,6 @@ const styles = StyleSheet.create({
     justifyContent: 'center',
     marginRight: 6,
   },
-  rankGold: {},
-  rankSilver: {},
-  rankBronze: {},
-  rankMedal: {
-    fontSize: 18,
-  },
   rankNum: {
     ...type.mono,
     fontSize: 14,
@@ -726,6 +733,7 @@ const styles = StyleSheet.create({
   trackInfo: {
     flex: 1,
     justifyContent: 'center',
+    marginRight: 8,
   },
   trackTitle: {
     ...type.headline,
@@ -831,7 +839,7 @@ const styles = StyleSheet.create({
   resetBtnAction: {
     width: 76,
     height: '100%',
-    backgroundColor: '#FF3B30',
+    backgroundColor: colors.danger,
     borderRadius: 999,
     justifyContent: 'center',
     alignItems: 'center',
@@ -840,7 +848,7 @@ const styles = StyleSheet.create({
   resetBtnText: {
     ...type.caption,
     fontSize: 11,
-    color: '#FFFFFF',
+    color: colors.text,
     fontWeight: '700',
   },
 });

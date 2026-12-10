@@ -11,8 +11,9 @@ let inflight: Promise<void> | null = null;
  * а при некоторых маршрутах звук вообще не стартует. 'doNotMix' — поведение обычного музыкального плеера.
  */
 export function configureAudioSession(force = false): Promise<void> {
+  if (inflight) return inflight;
   const now = Date.now();
-  if (!force && now - lastConfiguredAt < 1000) return inflight ?? Promise.resolve();
+  if (!force && now - lastConfiguredAt < 1000) return Promise.resolve();
   inflight = (async () => {
     try {
       await setAudioModeAsync({
@@ -25,6 +26,8 @@ export function configureAudioSession(force = false): Promise<void> {
       lastConfiguredAt = Date.now();
     } catch (error) {
       console.warn('[audioService] Failed to setAudioModeAsync:', error);
+    } finally {
+      inflight = null;
     }
   })();
   return inflight;

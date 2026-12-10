@@ -1,11 +1,12 @@
 import { createAudioPlayer, AudioPlayer } from 'expo-audio';
 import { TrackFile } from '../types';
-import { BpmRecord, BeatGridRecord, getState, patchState } from './library';
+import { BpmRecord, BeatGridRecord, getState, patchState, resolveTrackUri } from './library';
 import { WoufyFX } from '../../modules/woufy-fx';
 import {
   EnvelopeBuilder,
   fitBeatGrid,
   fitGlobalPhase,
+  preSmoothWindows,
   estimateBpmMulti,
   mixedOnset,
   OnsetWindow,
@@ -91,14 +92,21 @@ class BpmService {
   }
 
   private applyPause() {
-    // офлайн-анализ не трогает плееры — ему паузы не нужны; запасной режим (беззвучное проигрывание) работает только при остановленной музыке
-    this.paused = NATIVE ? false : this.pausedByMix || this.pausedByPlay;
+    // В нативном режиме офлайн-анализ не трогает плееры, но во время активного DJ-микса паузим его,
+    // чтобы DSP на JS-потоке не конкурировал с 40 мс PLL/кроссфейдом.
+    this.paused = NATIVE ? this.pausedByMix : this.pausedByMix || this.pausedByPlay;
     if (!this.paused) this.pump();
   }
 
   registerTags(tracks: TrackFile[]) {
     this.tags.clear();
     for (const t of tracks) if (t.bpmTag) this.tags.set(t.id, t.bpmTag);
+  }
+
+  updateTag(track: TrackFile) {
+    if (track.bpmTag) this.tags.set(track.id, track.bpmTag);
+    else this.tags.delete(track.id);
+    this.emit();
   }
 
   get(id: string): number | undefined {
@@ -276,15 +284,16 @@ class BpmService {
         try {
           let dur = 0;
           let getWin: (start: number, len: number) => Promise<Window | null>;
+          const resolvedUri = resolveTrackUri(track.uri || track.id);
 
           if (NATIVE) {
             // офлайн: читаем куски файла напрямую
-            const probe = await WoufyFX!.analyzeWindow(track.uri, 0, 0.05);
+            const probe = await WoufyFX!.analyzeWindow(resolvedUri, 0, 0.05);
             dur = probe.duration;
             getWin = async (start, len) => {
               if (done) return null;
               try {
-                const r = await WoufyFX!.analyzeWindow(track.uri, start, len);
+                const r = await WoufyFX!.analyzeWindow(resolvedUri, start, len);
                 if (r.energies.length < Math.ceil(6 / (HOP / r.sr))) return null;
                 return { energies: r.energies, lows: r.lows, sr: r.sr, c: r.c };
               } catch {
@@ -296,7 +305,7 @@ class BpmService {
             const p = player;
             if (!p.isAudioSamplingSupported) return finish(null);
             p.volume = 0;
-            p.replace({ uri: track.uri });
+            p.replace({ uri: resolvedUri });
 
             for (let i = 0; i < 60 && !p.isLoaded; i++) await wait(100);
             if (!p.isLoaded) return finish(null);
@@ -350,6 +359,8 @@ class BpmService {
           });
 
           // ── 2. Первичная оценка темпа по всем окнам сразу ──
+          await wait(0);
+          if (done) return;
           let center = manualBpm;
           if (!center) {
             const est = estimateBpmMulti(onsetWindows);
@@ -382,7 +393,10 @@ class BpmService {
           let bpm = prevRec?.source === 'manual' ? center : fit1.bpm;
 
           // ── 3. Уточнение BPM по всем окнам (хронологическая регрессия с отбрасыванием выбросов) ──
+          const smoothedWindows = preSmoothWindows(onsetWindows);
           if (prevRec?.source !== 'manual' && onsetWindows.length >= 2) {
+            await wait(0);
+            if (done) return;
             const sortedWins = [...onsetWindows].sort((a, b) => a.c - b.c);
             const perWinFits: { t: number; weight: number }[] = [];
             for (const w of sortedWins) {
@@ -428,10 +442,15 @@ class BpmService {
             }
 
             // ── 4. Глобальная фазово-когерентная доводка BPM (±0.12 BPM, шаг 0.005) ──
-            let bestGlobal = fitGlobalPhase(onsetWindows, bpm);
+            let bestGlobal = fitGlobalPhase(smoothedWindows, bpm);
             let bestBpm = bpm;
+            let iter = 0;
             for (let cand = bpm - 0.12; cand <= bpm + 0.1201; cand += 0.005) {
-              const g = fitGlobalPhase(onsetWindows, cand);
+              if (++iter % 16 === 0) {
+                await wait(0);
+                if (done) return;
+              }
+              const g = fitGlobalPhase(smoothedWindows, cand);
               if (g.score > bestGlobal.score) {
                 bestGlobal = g;
                 bestBpm = cand;
@@ -442,7 +461,7 @@ class BpmService {
             // Привязка к круглому студийному темпу (целое или .5) ТОЛЬКО если он подтверждается реальными ударами (≥97% score)
             const snapped = Math.round(bpm * 2) / 2;
             if (Math.abs(bpm - snapped) < 0.06) {
-              const snapFit = fitGlobalPhase(onsetWindows, snapped);
+              const snapFit = fitGlobalPhase(smoothedWindows, snapped);
               if (snapFit.score >= bestGlobal.score * 0.97) {
                 bpm = snapped;
               }
@@ -451,7 +470,7 @@ class BpmService {
 
           // ── 5. Финальная глобальная фаза строго для итогового BPM (исключает любой фазовый сдвиг после округления!) ──
           const finalBpm = round3(bpm);
-          const { phase } = fitGlobalPhase(onsetWindows, finalBpm);
+          const { phase } = fitGlobalPhase(smoothedWindows, finalBpm);
           finish({
             bpm: Math.round((manualBpm ?? finalBpm) * 100) / 100,
             grid: { bpm: finalBpm, phase: round3(phase) },

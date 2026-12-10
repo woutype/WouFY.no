@@ -1,16 +1,17 @@
 import ExpoModulesCore
 import AVFoundation
 import MediaPlayer
+import QuartzCore
 import UIKit
 import PhotosUI
 
-private var pickerKey: UInt8 = 0
+nonisolated(unsafe) private var pickerKey: UInt8 = 0
 
-final class PHPickerHandler: NSObject, PHPickerViewControllerDelegate, UIAdaptivePresentationControllerDelegate {
+final class PHPickerHandler: NSObject, PHPickerViewControllerDelegate, UIAdaptivePresentationControllerDelegate, @unchecked Sendable {
   private let lock = NSLock()
-  private var completion: ((String?) -> Void)?
+  private var completion: (@Sendable (String?) -> Void)?
 
-  init(completion: @escaping (String?) -> Void) {
+  init(completion: @escaping @Sendable (String?) -> Void) {
     self.completion = completion
   }
 
@@ -41,8 +42,12 @@ final class PHPickerHandler: NSObject, PHPickerViewControllerDelegate, UIAdaptiv
       let dir = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)[0]
       let fileURL = dir.appendingPathComponent(fileName)
       if let data = img.jpegData(compressionQuality: 0.95) {
-        try? data.write(to: fileURL)
-        self.finish(fileURL.absoluteString)
+        do {
+          try data.write(to: fileURL, options: .atomic)
+          self.finish(fileURL.absoluteString)
+        } catch {
+          self.finish(nil)
+        }
       } else {
         self.finish(nil)
       }
@@ -50,13 +55,13 @@ final class PHPickerHandler: NSObject, PHPickerViewControllerDelegate, UIAdaptiv
   }
 }
 
-private var exportKey: UInt8 = 0
+nonisolated(unsafe) private var exportKey: UInt8 = 0
 
-final class DocumentExportHandler: NSObject, UIDocumentPickerDelegate, UIAdaptivePresentationControllerDelegate {
+final class DocumentExportHandler: NSObject, UIDocumentPickerDelegate, UIAdaptivePresentationControllerDelegate, @unchecked Sendable {
   private let lock = NSLock()
-  private var completion: ((String?) -> Void)?
+  private var completion: (@Sendable (String?) -> Void)?
 
-  init(completion: @escaping (String?) -> Void) {
+  init(completion: @escaping @Sendable (String?) -> Void) {
     self.completion = completion
   }
 
@@ -99,7 +104,9 @@ public class WoufyFXModule: Module {
   private var remoteTokens: [(MPRemoteCommand, Any)] = []
   private var interruptionObserver: NSObjectProtocol?
   private var routeChangeObserver: NSObjectProtocol?
+  private var mediaResetObserver: NSObjectProtocol?
   private var directoryWatcher: DirectoryWatcher?
+  private let watcherLock = NSLock()
 
   // Состояние Now Playing (читается и пишется строго на главной очереди)
   private var nowPlayingGeneration: Int = 0
@@ -109,6 +116,7 @@ public class WoufyFXModule: Module {
   private var nowPlayingPositionUpdatedAt: CFTimeInterval = 0
   private var nowPlayingDuration: Double = 0.0
   private var sessionActive: Bool = false
+  private var wasPlayingBeforeInterruption: Bool = false
 
   private func getPlayer(_ id: String) -> FXPlayer? {
     playersLock.lock()
@@ -135,7 +143,7 @@ public class WoufyFXModule: Module {
       p.onEnded = { [weak self] in
         self?.sendEvent("onEnded", ["id": id])
       }
-      p.onSamples = { [weak self] frames in
+      p.setOnSamples { [weak self] frames in
         self?.sendEvent("onSamples", ["id": id, "frames": frames])
       }
       self.players[id] = p
@@ -154,11 +162,16 @@ public class WoufyFXModule: Module {
         promise.resolve(0.0)
         return
       }
+      let token = p.beginLoad()
       let url = parseLocalFileURL(uri)
       DispatchQueue.global(qos: .userInteractive).async {
         do {
           let f = try FXPlayer.openAudioFile(url: url)
           DispatchQueue.main.async {
+            guard p.isLoadCurrent(token) else {
+              promise.resolve(0.0)
+              return
+            }
             let d = p.applyLoadedFile(f, autoPlay: false, seekTo: 0)
             promise.resolve(d)
           }
@@ -173,11 +186,16 @@ public class WoufyFXModule: Module {
         promise.resolve(0.0)
         return
       }
+      let token = p.beginLoad()
       let url = parseLocalFileURL(uri)
       DispatchQueue.global(qos: .userInteractive).async {
         do {
           let f = try FXPlayer.openAudioFile(url: url)
           DispatchQueue.main.async {
+            guard p.isLoadCurrent(token) else {
+              promise.resolve(0.0)
+              return
+            }
             self.ensureSessionActiveOnMain()
             let d = p.applyLoadedFile(f, autoPlay: true, seekTo: seekTo)
             promise.resolve(d)
@@ -193,9 +211,11 @@ public class WoufyFXModule: Module {
       self.getPlayer(id)?.play()
     }.runOnQueue(DispatchQueue.main)
 
-    AsyncFunction("pause") { (id: String) -> Void in
-      self.getPlayer(id)?.pause()
-    }.runOnQueue(DispatchQueue.main)
+    Function("pause") { (id: String) -> Void in
+      DispatchQueue.main.async {
+        self.getPlayer(id)?.pause()
+      }
+    }
 
     AsyncFunction("seek") { (id: String, seconds: Double) -> Void in
       self.getPlayer(id)?.seek(to: seconds)
@@ -342,7 +362,6 @@ public class WoufyFXModule: Module {
 
     Function("updateNowPlaying") { (position: Double, rate: Double) -> Void in
       DispatchQueue.main.async {
-        self.enforceLockScreenCommands()
         self.applyNowPlayingPlaybackState(position: position, rate: rate)
       }
     }
@@ -393,26 +412,30 @@ public class WoufyFXModule: Module {
 
     Function("startDirectoryWatcher") { (directoryUri: String) -> Void in
       let url = parseLocalFileURL(directoryUri)
-      self.directoryWatcher?.stop()
+      self.watcherLock.lock()
+      let old = self.directoryWatcher
       let watcher = DirectoryWatcher(url: url)
       watcher.onChange = { [weak self] in
         self?.sendEvent("onLibraryChanged", [:])
       }
-      watcher.start()
       self.directoryWatcher = watcher
+      self.watcherLock.unlock()
+      old?.stop()
+      watcher.start()
     }
 
     Function("stopDirectoryWatcher") { () -> Void in
-      self.directoryWatcher?.stop()
+      self.watcherLock.lock()
+      let old = self.directoryWatcher
       self.directoryWatcher = nil
+      self.watcherLock.unlock()
+      old?.stop()
     }
 
     AsyncFunction("pickImage") { () -> String? in
-      return try await withCheckedThrowingContinuation { continuation in
+      return await withCheckedContinuation { continuation in
         DispatchQueue.main.async {
-          guard let rootVC = UIApplication.shared.connectedScenes
-            .compactMap({ ($0 as? UIWindowScene)?.keyWindow?.rootViewController })
-            .first ?? UIApplication.shared.windows.first(where: { $0.isKeyWindow })?.rootViewController else {
+          guard let topVC = self.topViewController() else {
             continuation.resume(returning: nil)
             return
           }
@@ -426,23 +449,17 @@ public class WoufyFXModule: Module {
           picker.delegate = handler
           picker.presentationController?.delegate = handler
           objc_setAssociatedObject(picker, &pickerKey, handler, .OBJC_ASSOCIATION_RETAIN_NONATOMIC)
-          rootVC.present(picker, animated: true)
+          topVC.present(picker, animated: true)
         }
       }
     }
 
     AsyncFunction("exportFileToFiles") { (fileUri: String, initialDirUri: String?) -> String? in
-      return try await withCheckedThrowingContinuation { continuation in
+      return await withCheckedContinuation { continuation in
         DispatchQueue.main.async {
-          guard let rootVC = UIApplication.shared.connectedScenes
-            .compactMap({ ($0 as? UIWindowScene)?.keyWindow?.rootViewController })
-            .first ?? UIApplication.shared.windows.first(where: { $0.isKeyWindow })?.rootViewController else {
+          guard let topVC = self.topViewController() else {
             continuation.resume(returning: nil)
             return
-          }
-          var topVC = rootVC
-          while let presented = topVC.presentedViewController {
-            topVC = presented
           }
           let srcUrl = parseLocalFileURL(fileUri)
           let picker = UIDocumentPickerViewController(forExporting: [srcUrl], asCopy: true)
@@ -517,14 +534,8 @@ public class WoufyFXModule: Module {
       return await MainActor.run {
         let fileURL = parseLocalFileURL(uri)
         guard FileManager.default.fileExists(atPath: fileURL.path) else { return false }
-        guard let rootVC = UIApplication.shared.connectedScenes
-          .compactMap({ ($0 as? UIWindowScene)?.keyWindow?.rootViewController })
-          .first ?? UIApplication.shared.windows.first(where: { $0.isKeyWindow })?.rootViewController else {
+        guard let topVC = self.topViewController() else {
           return false
-        }
-        var topVC = rootVC
-        while let presented = topVC.presentedViewController {
-          topVC = presented
         }
         let activityVC = UIActivityViewController(activityItems: [fileURL], applicationActivities: nil)
         if let pop = activityVC.popoverPresentationController {
@@ -537,16 +548,38 @@ public class WoufyFXModule: Module {
     }
 
     OnDestroy { () -> Void in
-      self.directoryWatcher?.stop()
+      self.watcherLock.lock()
+      let watcher = self.directoryWatcher
       self.directoryWatcher = nil
+      self.watcherLock.unlock()
+      watcher?.stop()
       self.haptics.stop()
-      self.removeRemote()
+      if Thread.isMainThread {
+        self.removeRemote()
+      } else {
+        DispatchQueue.main.async { [weak self] in
+          self?.removeRemote()
+        }
+      }
       self.playersLock.lock()
       let allPlayers = Array(self.players.values)
       self.players.removeAll()
       self.playersLock.unlock()
       for p in allPlayers { p.destroy() }
     }
+  }
+
+  private func topViewController() -> UIViewController? {
+    let scenes = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }
+    let rootVC = scenes
+      .first(where: { $0.activationState == .foregroundActive })?.keyWindow?.rootViewController
+      ?? scenes.compactMap({ $0.keyWindow?.rootViewController }).first
+      ?? scenes.flatMap({ $0.windows }).first(where: { $0.isKeyWindow })?.rootViewController
+    guard var topVC = rootVC else { return nil }
+    while let presented = topVC.presentedViewController {
+      topVC = presented
+    }
+    return topVC
   }
 
   private func enforceLockScreenCommands() {
@@ -639,12 +672,23 @@ public class WoufyFXModule: Module {
     }
   }
 
+  private func anyPlayerPlaying() -> Bool {
+    playersLock.lock()
+    let all = Array(players.values)
+    playersLock.unlock()
+    return all.contains { $0.isPlaying() }
+  }
+
   private func ensureSessionActiveOnMain() {
     if sessionActive { return }
     let s = AVAudioSession.sharedInstance()
-    try? s.setCategory(.playback, mode: .default, policy: .longFormAudio, options: [])
-    try? s.setActive(true)
-    sessionActive = true
+    do {
+      try s.setCategory(.playback, mode: .default, policy: .longFormAudio, options: [])
+      try s.setActive(true)
+      sessionActive = true
+    } catch {
+      NSLog("[WoufyFX] audio session activation failed: \(error)")
+    }
   }
 
   private func deactivateAudioSessionForPause() {
@@ -662,6 +706,7 @@ public class WoufyFXModule: Module {
     c.playCommand.isEnabled = true
     let playToken = c.playCommand.addTarget { [weak self] _ in
       guard let self = self else { return .commandFailed }
+      self.ensureSessionActiveOnMain()
       let pos = self.estimatedNowPlayingPosition()
       let rate = self.nowPlayingLastNonZeroRate > 0 ? self.nowPlayingLastNonZeroRate : 1.0
       self.applyNowPlayingPlaybackState(position: pos, rate: rate)
@@ -694,6 +739,7 @@ public class WoufyFXModule: Module {
         self.deactivateAudioSessionForPause()
         self.sendEvent("onRemote", ["command": "pause"])
       } else {
+        self.ensureSessionActiveOnMain()
         let rate = self.nowPlayingLastNonZeroRate > 0 ? self.nowPlayingLastNonZeroRate : 1.0
         self.applyNowPlayingPlaybackState(position: pos, rate: rate)
         self.sendEvent("onRemote", ["command": "play"])
@@ -726,8 +772,6 @@ public class WoufyFXModule: Module {
     }
     remoteTokens.append((c.changePlaybackPositionCommand, seekToken))
 
-    UIApplication.shared.beginReceivingRemoteControlEvents()
-
     interruptionObserver = NotificationCenter.default.addObserver(
       forName: AVAudioSession.interruptionNotification,
       object: nil,
@@ -739,13 +783,17 @@ public class WoufyFXModule: Module {
         let type = AVAudioSession.InterruptionType(rawValue: raw)
       else { return }
       if type == .began {
+        self.wasPlayingBeforeInterruption = self.nowPlayingRate > 0 || self.anyPlayerPlaying()
         self.sessionActive = false
         self.pauseAllPlayersImmediately()
         self.applyNowPlayingPlaybackState(position: self.estimatedNowPlayingPosition(), rate: 0.0)
         self.sendEvent("onRemote", ["command": "interruption_pause"])
       } else if type == .ended {
+        let shouldResume = self.wasPlayingBeforeInterruption
+        self.wasPlayingBeforeInterruption = false
         let optRaw = note.userInfo?[AVAudioSessionInterruptionOptionKey] as? UInt ?? 0
-        if AVAudioSession.InterruptionOptions(rawValue: optRaw).contains(.shouldResume) {
+        if shouldResume && AVAudioSession.InterruptionOptions(rawValue: optRaw).contains(.shouldResume) {
+          self.ensureSessionActiveOnMain()
           let rate = self.nowPlayingLastNonZeroRate > 0 ? self.nowPlayingLastNonZeroRate : 1.0
           self.applyNowPlayingPlaybackState(position: self.estimatedNowPlayingPosition(), rate: rate)
           self.sendEvent("onRemote", ["command": "interruption_play"])
@@ -769,6 +817,21 @@ public class WoufyFXModule: Module {
       self.deactivateAudioSessionForPause()
       self.sendEvent("onRemote", ["command": "pause"])
     }
+
+    mediaResetObserver = NotificationCenter.default.addObserver(
+      forName: AVAudioSession.mediaServicesWereResetNotification,
+      object: nil,
+      queue: .main
+    ) { [weak self] _ in
+      guard let self = self else { return }
+      self.sessionActive = false
+      self.playersLock.lock()
+      let all = Array(self.players.values)
+      self.playersLock.unlock()
+      for p in all { p.handleMediaServicesReset() }
+      self.applyNowPlayingPlaybackState(position: self.estimatedNowPlayingPosition(), rate: 0.0)
+      self.sendEvent("onRemote", ["command": "pause"])
+    }
   }
 
   private func removeRemote() {
@@ -781,6 +844,10 @@ public class WoufyFXModule: Module {
     if let o = routeChangeObserver {
       NotificationCenter.default.removeObserver(o)
       routeChangeObserver = nil
+    }
+    if let o = mediaResetObserver {
+      NotificationCenter.default.removeObserver(o)
+      mediaResetObserver = nil
     }
   }
 }

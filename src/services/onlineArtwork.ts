@@ -28,7 +28,14 @@ export async function searchOnlineCovers(artist: string, title: string): Promise
     if (!query) return [];
 
     const url = `https://itunes.apple.com/search?term=${encodeURIComponent(query)}&entity=song&limit=6`;
-    const res = await fetch(url);
+    const ctrl = new AbortController();
+    const tId = setTimeout(() => ctrl.abort(), 7000);
+    let res: Response;
+    try {
+      res = await fetch(url, { signal: ctrl.signal });
+    } finally {
+      clearTimeout(tId);
+    }
     if (!res.ok) return [];
 
     const json = await res.json();

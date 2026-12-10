@@ -180,6 +180,10 @@ export class AudioEngine {
   private errorSkips = 0;
   private errorSkipTimer: ReturnType<typeof setTimeout> | null = null;
   private timer: ReturnType<typeof setInterval> | null = null;
+  private statsTimer: ReturnType<typeof setInterval> | null = null;
+  private persistVolTimer: ReturnType<typeof setTimeout> | null = null;
+  private volumeUnsub: (() => void) | null = null;
+  private pendingBurst: { track: TrackFile; seekTo?: number; token: number } | null = null;
   private subs: { remove: () => void }[] = [];
   private bpmLookup: (t: TrackFile) => number | undefined = () => undefined;
   private gridLookup: (t: TrackFile) => BeatGrid | undefined = () => undefined;
@@ -236,16 +240,15 @@ export class AudioEngine {
       activeFilterLabel: null,
     };
     this.attachPlayers();
-    this.timer = setInterval(this.tick, this.tickMs);
 
     setRemoteHandler((cmd, pos) => this.handleRemote(cmd, pos));
 
     // Синхронизация с физической громкостью телефона (кнопки iPhone и Центр управления)
-    volumeService.addListener((vol) => {
+    this.volumeUnsub = volumeService.addListener((vol) => {
       if (Date.now() - this.lastUserVolumeChangeAt < 400) return;
       if (Math.abs(this.state.volume - vol) >= 0.005) {
         this.set({ volume: vol });
-        this.persist();
+        this.scheduleVolumePersist();
       }
     });
   }
@@ -278,6 +281,7 @@ export class AudioEngine {
       if (!this.playIntent) this.togglePlay();
       else this.syncLockScreenPlayback();
     } else if (cmd === 'pause' || cmd === 'interruption_pause') {
+      if (cmd === 'interruption_pause') this.audioSessionConfigured = false;
       if (this.playIntent) this.togglePlay();
       else this.syncLockScreenPlayback();
     } else if (cmd === 'toggle') this.togglePlay();
@@ -307,7 +311,11 @@ export class AudioEngine {
 
   /** Нужна ли обработка темпа/тона (иначе нативный time-pitch отключается — заметно меньше нагрузка на процессор) */
   private needTempo(): boolean {
-    return this.fxd.speed !== 1 || (this.dj.crossfadeEnabled && (this.dj.bpmTransitionEnabled || Boolean(this.dj.mashupEnabled)));
+    return (
+      this.fxd.speed !== 1 ||
+      Boolean(this.trans?.plan.tempo) ||
+      (this.dj.crossfadeEnabled && (this.dj.bpmTransitionEnabled || Boolean(this.dj.mashupEnabled)))
+    );
   }
 
   /** Кэш последней выставленной скорости: повторная установка того же значения у AVPlayer = лишний провал звука */
@@ -503,11 +511,20 @@ export class AudioEngine {
   }
 
   setDJ(dj: DJSettings) {
+    const prev = this.dj;
     this.dj = dj;
-    if (!dj.crossfadeEnabled && this.trans) this.cancelTransition();
+    if (
+      this.trans &&
+      (!dj.crossfadeEnabled ||
+        Boolean(dj.mashupEnabled) !== Boolean(prev.mashupEnabled) ||
+        Boolean(dj.bpmTransitionEnabled) !== Boolean(prev.bpmTransitionEnabled))
+    ) {
+      this.cancelTransition();
+    }
     this.prep = null;
     this.mixBlockedFor = null;
     this.updateMode();
+    this.syncTimers();
   }
 
   /* ───────────── геттеры для UI ───────────── */
@@ -631,6 +648,11 @@ export class AudioEngine {
     let index = d.index;
     const prevWasDeleted = Boolean(prevCurrentId && !byId.has(prevCurrentId));
 
+    // Если во время активной склейки удалили входящий трек — отменяем переход, чтобы не переключиться на удалённый файл
+    if (this.trans && !byId.has(this.trans.toId)) {
+      this.cancelTransition();
+    }
+
     if (prevWasDeleted) {
       if (this.trans) this.cancelTransition();
       this.playIntent = false;
@@ -641,7 +663,9 @@ export class AudioEngine {
       });
       statsService.finalizeCurrent(true);
       index = d.queue.length > 0 ? 0 : -1;
-      this.set({ queue: d.queue, index, isPlaying: false, duration: 0, pinned: d.pinned });
+      const upNextCount = this.syncUpNextState(d.queue, index);
+      this.set({ queue: d.queue, index, isPlaying: false, duration: 0, pinned: d.pinned, upNextCount });
+      this.syncTimers();
       if (index >= 0) {
         this.prepare(index);
       } else {
@@ -654,7 +678,8 @@ export class AudioEngine {
     if (index < 0 && d.queue.length > 0 && !this.playIntent) index = 0;
 
     const changed = d.queue[index]?.id !== prevCurrentId;
-    this.set({ queue: d.queue, index, pinned: d.pinned });
+    const upNextCount = this.syncUpNextState(d.queue, index);
+    this.set({ queue: d.queue, index, pinned: d.pinned, upNextCount });
     if (changed && index >= 0) this.prepare(index);
     else this.notifyTrackChange();
   }
@@ -717,6 +742,7 @@ export class AudioEngine {
   moveQueueItem(from: number, to: number) {
     const q = [...this.state.queue];
     if (from < 0 || from >= q.length || to < 0 || to >= q.length || from === to) return;
+    this.settleTransition();
     const [item] = q.splice(from, 1);
     q.splice(to, 0, item);
     let index = this.state.index;
@@ -762,18 +788,11 @@ export class AudioEngine {
     return this.upNextIds.length;
   }
 
-  /** Добавляет трек в конец блока «Поставлены следующими» (FIFO) и возвращает его новый индекс в очереди */
-  playNext(fromIndex: number): number {
-    const q = this.state.queue;
-    if (fromIndex < 0 || fromIndex >= q.length) return fromIndex;
-    const track = q[fromIndex];
-    if (!track) return fromIndex;
-    return this.enqueueNextTrack(track.id);
-  }
-
   /** Добавляет любой трек библиотеки в конец блока «Поставлены следующими» (FIFO) — работает даже если в Треках открыт поиск */
   enqueueNextTrack(trackId: string): number {
-    const curIdx = this.state.index >= 0 ? this.state.index : 0;
+    this.settleTransition();
+    const hadIndex = this.state.index >= 0;
+    const curIdx = hadIndex ? this.state.index : 0;
     const curId = this.state.queue[curIdx]?.id;
     if (!trackId || trackId === curId) return curIdx;
 
@@ -793,9 +812,6 @@ export class AudioEngine {
     const offset = existed ? Math.max(0, prevCount - 1) : prevCount;
     this.upNextIds.push(trackId);
 
-    const desiredAfterCur = curIdx + 1 + offset;
-    const targetIdx = fromIndex < curIdx ? Math.min(q.length - 1, desiredAfterCur - 1) : Math.min(q.length - 1, desiredAfterCur);
-
     const [item] = q.splice(fromIndex, 1);
     let nextCurIdx = curIdx;
     if (fromIndex < curIdx) nextCurIdx -= 1;
@@ -804,7 +820,7 @@ export class AudioEngine {
 
     // Обновляем базовый порядок (если очередь не отфильтрована)
     const isFilteredOrSorted =
-      Boolean(this.query) || this.sortMode !== 'default' || this.searchLyrics || this.onlyWithLyrics || this.onlyWithArtwork;
+      Boolean(this.query) || this.sortMode !== 'default' || this.onlyWithLyrics || this.onlyWithArtwork;
     if (!isFilteredOrSorted) {
       const ids = q.map((t) => t.id);
       if (this.state.shuffle) this.shufflePerm = ids;
@@ -812,7 +828,13 @@ export class AudioEngine {
     }
 
     this.prep = null;
-    this.set({ queue: q, index: nextCurIdx, upNextCount: this.upNextIds.length });
+    this.set({
+      queue: q,
+      index: nextCurIdx,
+      upNextCount: this.upNextIds.length,
+      customReordered: isFilteredOrSorted ? true : this.state.customReordered,
+    });
+    if (!hadIndex && q.length > 0) this.prepare(nextCurIdx);
     setTimeout(() => this.persist(), 50);
     this.onTrackChange(this.currentTrack, this.upcoming());
     return insertAt;
@@ -827,12 +849,14 @@ export class AudioEngine {
   resetCustomReorder() {
     this.settleTransition();
     const d = this.deriveQueue();
+    this.upNextIds = [];
     this.prep = null;
     this.set({
       queue: d.queue,
       index: d.index,
       pinned: d.pinned,
       customReordered: false,
+      upNextCount: 0,
     });
     this.onTrackChange(this.currentTrack, this.upcoming());
   }
@@ -850,8 +874,17 @@ export class AudioEngine {
       this.baseOrder = [...this.shufflePerm];
     }
     const d = this.deriveQueue(cur?.id, on);
+    this.upNextIds = [];
     this.prep = null;
-    this.set({ shuffle: on, sort: this.sortMode, queue: d.queue, index: d.index, pinned: d.pinned, customReordered: false });
+    this.set({
+      shuffle: on,
+      sort: this.sortMode,
+      queue: d.queue,
+      index: d.index,
+      pinned: d.pinned,
+      customReordered: false,
+      upNextCount: 0,
+    });
     this.persist();
     this.onTrackChange(this.currentTrack, this.upcoming());
   }
@@ -907,7 +940,7 @@ export class AudioEngine {
       index: d.index,
       pinned: d.pinned,
       sort: ns,
-      filtered: nq.length > 0 || nsl || nol || noa,
+      filtered: nq.length > 0 || nol || noa,
       customReordered: false,
       upNextCount,
       activeFilterLabel,
@@ -929,6 +962,14 @@ export class AudioEngine {
    * syncToDevice=true — значение пришло из приложения (слайдер): пишем в системную громкость.
    * syncToDevice=false — значение прочитано с устройства: только обновляем слайдер.
    */
+  private scheduleVolumePersist() {
+    if (this.persistVolTimer) clearTimeout(this.persistVolTimer);
+    this.persistVolTimer = setTimeout(() => {
+      this.persistVolTimer = null;
+      this.persist();
+    }, 300);
+  }
+
   setVolume(v: number, syncToDevice = true) {
     const volume = clamp(v, 0, 1);
     if (syncToDevice) this.lastUserVolumeChangeAt = Date.now();
@@ -939,7 +980,7 @@ export class AudioEngine {
         this.A.volume = volume;
       });
     }
-    this.persist();
+    this.scheduleVolumePersist();
   }
 
   /* ───────────── управление воспроизведением ───────────── */
@@ -956,9 +997,9 @@ export class AudioEngine {
         this.searchLyrics = false;
         this.onlyWithLyrics = false;
         this.onlyWithArtwork = false;
-        const d = this.deriveQueue(id, false);
+        const d = this.deriveQueue(id, this.state.shuffle);
         const upNextCount = this.syncUpNextState(d.queue, d.index);
-        this.set({ queue: d.queue, index: d.index, shuffle: false, filtered: false, pinned: d.pinned, customReordered: false, upNextCount, activeFilterLabel: null });
+        this.set({ queue: d.queue, index: d.index, filtered: false, pinned: d.pinned, customReordered: false, upNextCount, activeFilterLabel: null });
         if (d.index >= 0) this.playIndex(d.index, seekTo);
       }
     }
@@ -1018,41 +1059,42 @@ export class AudioEngine {
     this.lastCommandAt = Date.now();
     const token = ++this.playToken;
 
-    // 1. Мгновенно переключаем визуальный UI (0ms): обложка, название, карточка и очередь обновляются без малейшей задержки
-    const upNextCount = this.syncUpNextState(this.state.queue, index);
-    this.prep = null;
-    this.set({ index, isPlaying: true, duration: 0, player: this.A, mixing: false, upNextCount });
-    this.updateLockScreen(this.A, t);
-    this.onTrackChange(t, this.upcoming());
-    this.persist();
-
-    // 2. Умная защита от заклинивания нативного AVPlayer при быстром перелистывании (2+ трека подряд)
+    // 1. Определяем, одиночное это нажатие или быстрое пролистывание
     const now = Date.now();
-    const isBurst = now - this.lastSkipTime < 260;
+    const isBurst = now - this.lastSkipTime < 220;
     this.lastSkipTime = now;
 
     if (this.skipDebounceTimer) {
       clearTimeout(this.skipDebounceTimer);
       this.skipDebounceTimer = null;
+      this.pendingBurst = null;
     }
 
+    // 2. Сначала мгновенно запускаем нативное открытие/старт трека (параллельно с рендером React!)
     if (isBurst) {
-      // Быстрое пролистывание: сразу глушим звук предыдущего трека
       safe(() => {
         this.A.pause();
         this.B.pause();
       });
-      // Откладываем тяжелый native replaceCurrentItem на 120ms:
-      // если пользователь нажмет еще раз, этот таймер сбросится и AVPlayer загрузит ТОЛЬКО финальный трек,
-      // полностью исключая 2-3 секундный затуп из-за отмены очередей AVPlayerItem
+      this.pendingBurst = { track: t, seekTo, token };
       this.skipDebounceTimer = setTimeout(() => {
         this.skipDebounceTimer = null;
-        this.performLoadAndPlay(t, seekTo, token);
-      }, 120);
+        const pending = this.pendingBurst;
+        this.pendingBurst = null;
+        if (pending) this.performLoadAndPlay(pending.track, pending.seekTo, pending.token);
+      }, 90);
     } else {
-      // Одиночное переключение — стартуем сразу без задержек
       this.performLoadAndPlay(t, seekTo, token);
     }
+
+    // 3. Обновляем UI, Lock Screen, BPM-очередь и кэш уже параллельно с запуском звука
+    const upNextCount = this.syncUpNextState(this.state.queue, index);
+    this.prep = null;
+    this.set({ index, isPlaying: true, duration: 0, player: this.A, mixing: false, upNextCount });
+    this.syncTimers();
+    this.updateLockScreen(this.A, t, seekTo ?? 0);
+    this.onTrackChange(t, this.upcoming());
+    this.persist();
   }
 
   private performLoadAndPlay(t: TrackFile, seekTo: number | undefined, token: number) {
@@ -1077,7 +1119,7 @@ export class AudioEngine {
         a.muted = false;
         a.loadAndPlay!(uri, typeof seekTo === 'number' && seekTo > 0 ? seekTo : 0);
       });
-      statsService.onTrackStart(t, this.state.duration, seekTo ?? 0);
+      statsService.onTrackStart(t, 0, seekTo ?? 0);
       return;
     }
 
@@ -1116,7 +1158,7 @@ export class AudioEngine {
       });
     }
 
-    statsService.onTrackStart(t, this.state.duration, seekTo ?? 0);
+    statsService.onTrackStart(t, 0, seekTo ?? 0);
   }
 
   togglePlay() {
@@ -1131,6 +1173,7 @@ export class AudioEngine {
       if (this.skipDebounceTimer) {
         clearTimeout(this.skipDebounceTimer);
         this.skipDebounceTimer = null;
+        this.pendingBurst = null;
       }
       safe(() => {
         this.A.pause();
@@ -1138,10 +1181,12 @@ export class AudioEngine {
       });
       statsService.finalizeCurrent(true);
       this.set({ isPlaying: false });
+      this.syncTimers();
       if (this.pendingNative && !this.trans) this.applyPendingMode(true);
       this.syncLockScreenPlayback();
       // Освобождаем системную аудио-сессию, чтобы iOS и другие приложения (запись голосовых в Telegram)
       // сразу видели, что музыка остановлена (виджет экрана блокировки при этом сохраняется в .paused)
+      this.audioSessionConfigured = false;
       safe(() => WoufyFX?.deactivateSession?.().catch(() => {}));
     } else {
       this.playIntent = true;
@@ -1153,6 +1198,7 @@ export class AudioEngine {
       // Если плеер пуст или еще не был готов: загружаем текущий трек с гарантированным URI
       if (cur && !(safe(() => a.isLoaded) ?? false)) {
         this.set({ isPlaying: true });
+        this.syncTimers();
         this.syncLockScreenPlayback();
         this.performLoadAndPlay(cur, this.getPosition(), token);
         return;
@@ -1171,15 +1217,20 @@ export class AudioEngine {
           }
         });
       };
-      // После deactivateSession на паузе всегда реактивируем аудио-сессию перед стартом
-      configureAudioSession(true).then(() => {
-        this.audioSessionConfigured = true;
+      // На нативном FxPlayer сессия активируется прямо внутри WoufyFX.play без задержки expo-audio
+      if (a.isFx) {
         doPlay();
-      });
+      } else {
+        configureAudioSession(true).then(() => {
+          this.audioSessionConfigured = true;
+          doPlay();
+        });
+      }
       if (this.currentTrack) {
         statsService.onTrackStart(this.currentTrack, this.state.duration, this.getPosition());
       }
       this.set({ isPlaying: true });
+      this.syncTimers();
       this.syncLockScreenPlayback();
     }
   }
@@ -1248,7 +1299,11 @@ export class AudioEngine {
     this.mixBlockedFor = null;
     const clamped = Math.max(0, seconds);
     this.lastSeekTarget = { time: clamped, requestedAt: Date.now() };
-    safe(() => this.A.seekTo(clamped));
+    if (this.pendingBurst) {
+      this.pendingBurst.seekTo = clamped;
+    } else {
+      safe(() => this.A.seekTo(clamped));
+    }
     const fx = WoufyFX;
     if (fx) {
       safe(() => fx.updateNowPlaying(clamped, this.state.isPlaying ? this.fxd.speed : 0.0));
@@ -1371,10 +1426,11 @@ export class AudioEngine {
     const { repeat } = this.state;
     if (repeat === 'one') {
       statsService.finalizeCurrent(false);
-      safe(() => {
-        this.A.seekTo(0);
-        this.A.play();
-      });
+      Promise.resolve(safe(() => this.A.seekTo(0)))
+        .catch(() => {})
+        .finally(() => {
+          if (this.playIntent) safe(() => this.A.play());
+        });
       if (this.currentTrack) {
         statsService.onTrackStart(this.currentTrack, this.state.duration, 0);
       }
@@ -1389,6 +1445,7 @@ export class AudioEngine {
         this.A.seekTo(0);
       });
       this.set({ isPlaying: false });
+      this.syncTimers();
       this.syncLockScreenPlayback();
     } else {
       this.playIndex(n);
@@ -1472,11 +1529,42 @@ export class AudioEngine {
     this.onMixingChange(b);
   }
 
+  private syncTimers() {
+    const needTick = this.playIntent && (this.dj.crossfadeEnabled || Boolean(this.trans));
+    if (needTick) {
+      if (!this.timer) {
+        this.timer = setInterval(this.tick, this.tickMs);
+      }
+    } else if (this.timer) {
+      clearInterval(this.timer);
+      this.timer = null;
+      this.tickMs = TICK_IDLE_MS;
+    }
+    if (this.playIntent) {
+      if (!this.statsTimer) {
+        this.statsTimer = setInterval(() => {
+          if (!this.playIntent || this.trans?.uiSwitched) return;
+          const p = this.uiPlayer();
+          const pos = safe(() => p.currentTime);
+          const dur = safe(() => p.duration) ?? this.state.duration;
+          if (typeof pos === 'number' && !isNaN(pos)) {
+            statsService.onTrackPosition(pos, dur);
+          }
+        }, 1000);
+      }
+    } else if (this.statsTimer) {
+      clearInterval(this.statsTimer);
+      this.statsTimer = null;
+    }
+  }
+
   private setTickRate(ms: number) {
-    if (ms === this.tickMs) return;
+    if (ms === this.tickMs && this.timer) return;
     this.tickMs = ms;
-    if (this.timer) clearInterval(this.timer);
-    this.timer = setInterval(this.tick, ms);
+    if (this.timer) {
+      clearInterval(this.timer);
+      this.timer = setInterval(this.tick, ms);
+    }
   }
 
   private tick = () => {
@@ -1518,7 +1606,7 @@ export class AudioEngine {
     const cur = this.currentTrack;
     const nxt = this.state.queue[nextIdx];
     // В мэшапе всегда включаем подгон BPM, чтобы голос A и бит B жёстко совпадали по темпу
-    const plan = planMix(this.tempoOf(cur), this.tempoOf(nxt), this.dj.bpmTransitionEnabled || isMashup);
+    const plan = planMix(this.tempoOf(cur), this.tempoOf(nxt), this.dj.bpmTransitionEnabled || isMashup, isMashup);
     const remaining = dur - pos;
     const avg = (plan.tempo ? plan.avgRateA : 1) * this.fxd.speed;
 
@@ -1804,10 +1892,15 @@ export class AudioEngine {
     this.mixBlockedFor = null;
     this.lastCommandAt = Date.now();
     this.set({ mixing: false, player: t.to, isPlaying: this.playIntent });
-    // seekTo(0) на бывшем A-плеере откладываем: сначала он должен полностью остановиться
+    // seekTo(0) на бывшем A-плеере откладываем: сначала он должен полностью остановиться (и только если его не переиспользовали)
     const fromPlayer = t.from;
-    setTimeout(() => safe(() => fromPlayer.seekTo(0)), 300);
+    setTimeout(() => {
+      if (this.B === fromPlayer && !this.prep && !this.trans) {
+        safe(() => fromPlayer.seekTo(0));
+      }
+    }, 300);
     this.setBusy(false);
+    this.syncTimers();
     this.notifyTrackChange();
   }
 
@@ -1835,7 +1928,7 @@ export class AudioEngine {
 
   /* ───────────── экран блокировки и Dynamic Island ───────────── */
 
-  private updateLockScreen(player: AudioPlayer, t: TrackFile) {
+  private updateLockScreen(player: AudioPlayer, t: TrackFile, initialPos?: number) {
     const fx = WoufyFX;
     if (fx) {
       safe(() => {
@@ -1847,7 +1940,7 @@ export class AudioEngine {
           t.artworkUri ?? null,
           this.state.duration > 0 ? this.state.duration : 0
         );
-        const pos = this.getPosition();
+        const pos = initialPos !== undefined ? initialPos : this.getPosition();
         fx.updateNowPlaying(pos, this.state.isPlaying ? this.fxd.speed : 0.0);
       });
       // на экран блокировки — оригинал обложки (миниатюра там выглядела бы размытой)
@@ -1884,10 +1977,20 @@ export class AudioEngine {
 
   dispose() {
     if (this.timer) clearInterval(this.timer);
+    this.timer = null;
+    if (this.statsTimer) clearInterval(this.statsTimer);
+    this.statsTimer = null;
+    if (this.persistVolTimer) clearTimeout(this.persistVolTimer);
+    this.persistVolTimer = null;
+    if (this.errorSkipTimer) clearTimeout(this.errorSkipTimer);
+    this.errorSkipTimer = null;
     if (this.skipDebounceTimer) {
       clearTimeout(this.skipDebounceTimer);
       this.skipDebounceTimer = null;
+      this.pendingBurst = null;
     }
+    this.volumeUnsub?.();
+    this.volumeUnsub = null;
     fxRemote.handler = undefined;
     this.subs.forEach((s) => safe(() => s.remove()));
     this.players.forEach((p) => safe(() => p.remove()));

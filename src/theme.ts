@@ -1,5 +1,3 @@
-import { Platform } from 'react-native';
-
 /**
  * Дизайн-система Woufy: бездонный чёрный фон, чистое матовое стекло без эффектов,
  * никакого неона и 3D-засветов. Единственный акцент — чистый белый.
@@ -11,13 +9,16 @@ export const colors = {
   glassStrong: 'rgba(255,255,255,0.09)',
   glassPressed: 'rgba(255,255,255,0.13)',
   stroke: 'rgba(255,255,255,0.08)',
+  strokeGlass: 'rgba(255,255,255,0.14)',
   strokeSoft: 'rgba(255,255,255,0.04)',
   highlight: 'rgba(255,255,255,0.22)',
+  scrim: 'rgba(8,8,8,0.72)',
   text: '#FFFFFF',
   text2: 'rgba(255,255,255,0.55)',
   text3: 'rgba(255,255,255,0.30)',
   onAccent: '#080808',
   accent: '#FFFFFF',
+  success: '#34C759',
   danger: '#FF6B6B',
 };
 
@@ -27,15 +28,6 @@ export const radius = {
   lg: 24,
   xl: 32,
   pill: 999,
-};
-
-export const spacing = {
-  xs: 4,
-  sm: 8,
-  md: 12,
-  lg: 16,
-  xl: 24,
-  xxl: 32,
 };
 
 export const type = {
@@ -61,8 +53,6 @@ export const springs = {
   /** Короткая отзывчивая пружина для кнопок и обложки */
   snappy: { damping: 18, stiffness: 320, mass: 0.8 },
 };
-
-export const fontFamilyMono = Platform.select({ ios: 'Menlo', default: 'monospace' });
 
 export function formatTime(seconds: number): string {
   if (!seconds || isNaN(seconds) || seconds < 0) return '0:00';

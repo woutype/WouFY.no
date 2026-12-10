@@ -408,13 +408,12 @@ public class MetadataScanner {
 
 // MARK: - Наблюдатель за файловой системой (Kernel DispatchSource)
 
-public class DirectoryWatcher {
+public final class DirectoryWatcher: @unchecked Sendable {
   private var source: DispatchSourceFileSystemObject?
-  private var fileDescriptor: CInt = -1
   private let url: URL
   private let queue = DispatchQueue(label: "com.woufy.directoryWatcher")
   private var timer: DispatchSourceTimer?
-  public var onChange: (() -> Void)?
+  public var onChange: (@Sendable () -> Void)?
 
   public init(url: URL) {
     self.url = url
@@ -426,7 +425,6 @@ public class DirectoryWatcher {
       self.stopLocked()
       let fd = open(self.url.path, O_EVTONLY)
       guard fd != -1 else { return }
-      self.fileDescriptor = fd
 
       let src = DispatchSource.makeFileSystemObjectSource(
         fileDescriptor: fd,
@@ -468,12 +466,11 @@ public class DirectoryWatcher {
       s.cancel()
       source = nil
     }
-    fileDescriptor = -1
   }
 
   public func stop() {
-    queue.async { [weak self] in
-      self?.stopLocked()
+    queue.sync {
+      self.stopLocked()
     }
   }
 

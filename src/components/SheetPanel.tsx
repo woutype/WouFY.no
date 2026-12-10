@@ -1,4 +1,4 @@
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   Animated,
   Dimensions,
@@ -41,8 +41,10 @@ interface Props {
 
 const clamp = (v: number, lo: number, hi: number) => Math.min(hi, Math.max(lo, v));
 
+const UNDERLINE_BASE_W = 100;
+
 /** Каркас вторичных экранов: горизонтальный пейджер между Треками, Очередью, Текстом и Топом */
-export const SheetPanel: React.FC<Props> = ({
+export const SheetPanel: React.FC<Props> = React.memo(({
   mode,
   onModeChange,
   progress,
@@ -60,17 +62,11 @@ export const SheetPanel: React.FC<Props> = ({
   const modeIndex = (m: SheetMode) => Math.max(0, MODES.indexOf(m));
   const initialOffset = modeIndex(mode) * screenWidth;
   const scrollX = useRef(new Animated.Value(initialOffset)).current;
-  const isProgrammatic = useRef(false);
 
   // Синхронизация скролла при внешнем изменении mode
   useEffect(() => {
     const targetX = modeIndex(mode) * screenWidth;
-    isProgrammatic.current = true;
     (scrollRef.current as any)?.scrollTo({ x: targetX, animated: true });
-    const timer = setTimeout(() => {
-      isProgrammatic.current = false;
-    }, 350);
-    return () => clearTimeout(timer);
   }, [mode, screenWidth]);
 
   useEffect(() => {
@@ -133,16 +129,37 @@ export const SheetPanel: React.FC<Props> = ({
   const sX = layouts.stats?.x ?? 246;
   const sW = layouts.stats?.width ?? 66;
 
-  const lineLeft = scrollX.interpolate({
-    inputRange: [0, screenWidth, screenWidth * 2, screenWidth * 3],
-    outputRange: [tX, qX, lX, sX],
-    extrapolate: 'clamp',
-  });
-  const lineWidth = scrollX.interpolate({
-    inputRange: [0, screenWidth, screenWidth * 2, screenWidth * 3],
-    outputRange: [tW, qW, lW, sW],
-    extrapolate: 'clamp',
-  });
+  // Нативная анимация индикатора (useNativeDriver: true) через translateX + scaleX — 0 нагрузки на JS-поток при свайпах
+  const { lineTranslateX, lineScaleX } = useMemo(() => {
+    const inputRange = [0, screenWidth, screenWidth * 2, screenWidth * 3];
+    return {
+      lineTranslateX: scrollX.interpolate({
+        inputRange,
+        outputRange: [
+          tX + tW / 2 - UNDERLINE_BASE_W / 2,
+          qX + qW / 2 - UNDERLINE_BASE_W / 2,
+          lX + lW / 2 - UNDERLINE_BASE_W / 2,
+          sX + sW / 2 - UNDERLINE_BASE_W / 2,
+        ],
+        extrapolate: 'clamp',
+      }),
+      lineScaleX: scrollX.interpolate({
+        inputRange,
+        outputRange: [
+          tW / UNDERLINE_BASE_W,
+          qW / UNDERLINE_BASE_W,
+          lW / UNDERLINE_BASE_W,
+          sW / UNDERLINE_BASE_W,
+        ],
+        extrapolate: 'clamp',
+      }),
+    };
+  }, [scrollX, screenWidth, tX, tW, qX, qW, lX, lW, sX, sW]);
+
+  const handleScroll = useMemo(
+    () => Animated.event([{ nativeEvent: { contentOffset: { x: scrollX } } }], { useNativeDriver: true }),
+    [scrollX]
+  );
 
   const childrenArray = React.Children.toArray(children);
 
@@ -172,7 +189,16 @@ export const SheetPanel: React.FC<Props> = ({
               </PressableScale>
             );
           })}
-          <Animated.View style={[styles.slidingUnderline, { left: lineLeft, width: lineWidth }]} />
+          <Animated.View
+            style={[
+              styles.slidingUnderline,
+              {
+                left: 0,
+                width: UNDERLINE_BASE_W,
+                transform: [{ translateX: lineTranslateX }, { scaleX: lineScaleX }],
+              },
+            ]}
+          />
         </View>
         <PressableScale onPress={() => onSettle(1)} hitSlop={12}>
           <View style={styles.close}>
@@ -190,10 +216,7 @@ export const SheetPanel: React.FC<Props> = ({
         directionalLockEnabled
         scrollEnabled={scrollEnabled}
         scrollEventThrottle={16}
-        onScroll={Animated.event(
-          [{ nativeEvent: { contentOffset: { x: scrollX } } }],
-          { useNativeDriver: false }
-        )}
+        onScroll={handleScroll}
         onMomentumScrollEnd={onMomentumScrollEnd}
         contentOffset={{ x: initialOffset, y: 0 }}
         style={{ flex: 1 }}
@@ -206,7 +229,7 @@ export const SheetPanel: React.FC<Props> = ({
       </Animated.ScrollView>
     </View>
   );
-};
+});
 
 const styles = StyleSheet.create({
   header: { flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', paddingHorizontal: 16, paddingTop: 4, paddingBottom: 8 },

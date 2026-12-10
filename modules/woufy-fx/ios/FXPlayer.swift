@@ -1,5 +1,7 @@
 import AVFoundation
+import Darwin
 import Foundation
+import QuartzCore
 
 /// Один «плеер с эффектами» на AVAudioEngine.
 ///
@@ -10,13 +12,29 @@ import Foundation
 ///  • timePitch — темп и высота тона (Slowed / Speed Up / подгон BPM при склейке) без рваного звука;
 ///  • panMix — 8D: звук плавно «перетекает» из уха в ухо (панорама), работает и на колонках;
 ///  • wetEQ + reverb — чистый концертный зал (параллельный посыл без грязи в басах и металлического шипения в верхах).
-final class FXPlayer {
+final class FXPlayer: @unchecked Sendable {
   let id: String
 
   /// Вызывается, когда трек доиграл до конца (в главной очереди)
-  var onEnded: (() -> Void)?
+  var onEnded: (@Sendable () -> Void)?
   /// Блок моно-семплов (для визуализатора и тактильного отклика)
-  var onSamples: (([Double]) -> Void)?
+  private var onSamplesHandler: (@Sendable ([Double]) -> Void)?
+
+  private struct StateSnapshot {
+    var anchorPos: Double = 0
+    var anchorWall: CFTimeInterval = 0
+    var schedStartPos: Double = 0
+    var fileRate: Double = 44100
+    var effectiveRate: Double = 1.0
+    var duration: Double = 0
+    var wantsPlay: Bool = false
+    var isLoaded: Bool = false
+    var isDestroyed: Bool = false
+    var loadToken: UInt64 = 0
+  }
+
+  private let stateLock = NSLock()
+  private var snap = StateSnapshot()
 
   private let tapLock = NSLock()
   private var sampleBuffer = [Double](repeating: 0, count: 1024)
@@ -46,7 +64,7 @@ final class FXPlayer {
   private var anchorWall: CFTimeInterval = 0
   private var rate: Double = 1.0
   private var wantsPlay = false
-  private var graphReady = false
+  private var isDestroyed = false
   private var tapInstalled = false
   /// позиция файла (сек), с которой начался текущий scheduleSegment — от неё отсчитывается точное «отрендеренное» время
   private var schedStartPos: Double = 0
@@ -76,6 +94,62 @@ final class FXPlayer {
 
   deinit {
     if let o = configObserver { NotificationCenter.default.removeObserver(o) }
+    spatialTimer?.cancel()
+    idleWork?.cancel()
+  }
+
+  func setOnSamples(_ handler: (@Sendable ([Double]) -> Void)?) {
+    tapLock.lock()
+    onSamplesHandler = handler
+    tapLock.unlock()
+  }
+
+  func beginLoad() -> UInt64 {
+    stateLock.lock()
+    snap.loadToken &+= 1
+    let token = snap.loadToken
+    stateLock.unlock()
+    return token
+  }
+
+  func invalidatePendingLoad() {
+    stateLock.lock()
+    snap.loadToken &+= 1
+    stateLock.unlock()
+  }
+
+  func isLoadCurrent(_ token: UInt64) -> Bool {
+    stateLock.lock()
+    let ok = !snap.isDestroyed && snap.loadToken == token
+    stateLock.unlock()
+    return ok
+  }
+
+  private func syncSnapshot() {
+    let effRate = timePitch.bypass ? 1.0 : rate
+    stateLock.lock()
+    snap.anchorPos = anchorPos
+    snap.anchorWall = anchorWall
+    snap.schedStartPos = schedStartPos
+    snap.fileRate = fileRate
+    snap.effectiveRate = effRate
+    snap.duration = duration
+    snap.wantsPlay = wantsPlay
+    snap.isLoaded = file != nil
+    snap.isDestroyed = isDestroyed
+    stateLock.unlock()
+  }
+
+  func handleMediaServicesReset() {
+    onMain {
+      self.cancelIdlePause()
+      self.wantsPlay = false
+      self.needsReschedule = true
+      self.engineIdlePaused = true
+      self.tapInstalled = false
+      self.stopSpatialTimer()
+      self.syncSnapshot()
+    }
   }
 
   // MARK: - Граф
@@ -151,21 +225,26 @@ final class FXPlayer {
     panMix.outputVolume = 1
     timePitch.rate = 1
     timePitch.pitch = 0
-    graphReady = true
 
     // Регистрируем и подключаем Mid/Side изолятор голоса/бита (создаётся за ~2 мс, готов до любого мэшапа)
     MashupStemAU.ensureRegistered()
     AVAudioUnit.instantiate(with: MashupStemAU.componentDescription, options: []) { [weak self] unit, err in
       guard let self = self, let unit = unit, err == nil else { return }
       DispatchQueue.main.async {
+        guard !self.isDestroyed else { return }
         self.mashupUnit = unit
         self.engine.attach(unit)
         if let au = unit.auAudioUnit as? MashupStemAU {
           au.setMashupMode(vocalIsolate: self.pendingVocalIsolate, beatIsolate: self.pendingBeatIsolate)
         }
-        // Если файл уже загружен, но плеер на паузе — пересоединяем граф сразу
+        // Если файл уже загружен, но плеер на паузе — пересоединяем граф сразу (остановив движок, чтобы не сломать schedule)
         if let f = self.file, !self.wantsPlay {
+          if self.engine.isRunning {
+            self.engine.stop()
+            self.engineIdlePaused = true
+          }
           self.connectSource(format: f.processingFormat)
+          self.needsReschedule = true
         }
       }
     }
@@ -202,7 +281,7 @@ final class FXPlayer {
     }
   }
 
-  private func onMain(_ block: @escaping () -> Void) {
+  private func onMain(_ block: @escaping @Sendable () -> Void) {
     if Thread.isMainThread {
       block()
     } else {
@@ -211,13 +290,21 @@ final class FXPlayer {
   }
 
   private func handleConfigChange() {
-    guard file != nil else { return }
-    let pos = wantsPlay ? estimatedPositionWhilePlaying() : currentTime()
+    guard file != nil, !isDestroyed else { return }
     let was = wantsPlay
+    // После смены аудиомаршрута/частоты тап мог быть сброшен системой — переустановим при следующем запуске
+    tapInstalled = false
+    if !was {
+      needsReschedule = true
+      engineIdlePaused = true
+      syncSnapshot()
+      return
+    }
+    let pos = estimatedPositionWhilePlaying()
     engineIdlePaused = false
     startEngineIfNeeded()
     schedule(from: pos)
-    if was && wantsPlay { beginPlayback() }
+    if wantsPlay { beginPlayback() }
     applyTapState()
   }
 
@@ -276,17 +363,25 @@ final class FXPlayer {
     file = f
     fileRate = fmt.sampleRate
     duration = fileRate > 0 ? Double(f.length) / fileRate : 0
-    startEngineIfNeeded()
     let startSec = max(0, min(seekTo, duration))
     anchorPos = startSec
-    schedule(from: startSec)
-    applyTapState()
+    anchorWall = CACurrentMediaTime()
+    schedStartPos = startSec
 
     if autoPlay {
+      startEngineIfNeeded()
+      schedule(from: startSec)
+      applyTapState()
       wantsPlay = true
       beginPlayback()
     } else {
-      scheduleIdlePause(after: 45)
+      // Не запускаем AVAudioEngine при фоновой предзагрузке (Deck B / пауза) — экономим батарею и не ломаем Lock Screen
+      needsReschedule = true
+      engineIdlePaused = !engine.isRunning
+      if engine.isRunning {
+        scheduleIdlePause(after: 15)
+      }
+      syncSnapshot()
     }
     return duration
   }
@@ -313,12 +408,16 @@ final class FXPlayer {
       if wantsPlay {
         wantsPlay = false
         stopSpatialTimer()
+        syncSnapshot()
         DispatchQueue.main.async { [weak self] in
           self?.onEnded?()
         }
+      } else {
+        syncSnapshot()
       }
       return
     }
+    syncSnapshot()
     node.scheduleSegment(
       f,
       startingFrame: startFrame,
@@ -331,6 +430,7 @@ final class FXPlayer {
         self.wantsPlay = false
         self.anchorPos = self.duration
         self.stopSpatialTimer()
+        self.syncSnapshot()
         self.onEnded?()
       }
     }
@@ -340,11 +440,12 @@ final class FXPlayer {
     startEngineIfNeeded()
     anchorWall = CACurrentMediaTime()
     node.play()
+    syncSnapshot()
     if spatialOn { startSpatialTimer() }
   }
 
   func play() {
-    guard file != nil else { return }
+    guard file != nil, !isDestroyed else { return }
     if wantsPlay && node.isPlaying { return }
     cancelIdlePause()
     wantsPlay = true
@@ -361,6 +462,7 @@ final class FXPlayer {
   }
 
   func pause() {
+    invalidatePendingLoad()
     cancelIdlePause()
     anchorPos = currentTime()
     anchorWall = CACurrentMediaTime()
@@ -375,35 +477,55 @@ final class FXPlayer {
       engine.pause()
       engineIdlePaused = true
     }
+    syncSnapshot()
   }
 
   func seek(to seconds: Double) {
-    guard file != nil else { return }
+    guard file != nil, !isDestroyed else { return }
     let was = wantsPlay
-    needsReschedule = false
-    schedule(from: seconds)
-    if was && wantsPlay {
-      beginPlayback()
+    if was {
+      needsReschedule = false
+      schedule(from: seconds)
+      if wantsPlay {
+        beginPlayback()
+      }
+    } else {
+      anchorPos = max(0, min(seconds, duration))
+      anchorWall = CACurrentMediaTime()
+      schedStartPos = anchorPos
+      needsReschedule = true
+      syncSnapshot()
     }
   }
 
   /// Позиция в файле во время воспроизведения (используется и при configurationChange, когда node.isPlaying уже false)
   private func estimatedPositionWhilePlaying() -> Double {
-    if let t = renderedPosition() { return max(0, min(duration, t)) }
-    let t = anchorPos + max(0, CACurrentMediaTime() - anchorWall) * rate
+    let effRate = timePitch.bypass ? 1.0 : rate
+    if let t = renderedPosition(anchorWall: anchorWall, schedStartPos: schedStartPos, fileRate: fileRate, effectiveRate: effRate) {
+      return max(0, min(duration, t))
+    }
+    let t = anchorPos + max(0, CACurrentMediaTime() - anchorWall) * effRate
     return max(0, min(duration, t))
   }
 
-  /// Позиция в файле. Пока играет — по реально отрендеренным семплам узла (точность до долей миллисекунды и не зависит от того,
+  /// Позиция в файле (потокобезопасно с любого потока).
+  /// Пока играет — по реально отрендеренным семплам узла (точность до долей миллисекунды и не зависит от того,
   /// насколько поздно пришла команда play): именно по ней DJ-движок выравнивает удары двух треков. Иначе — запасной расчёт по часам.
   func currentTime() -> Double {
-    if wantsPlay && node.isPlaying {
-      return estimatedPositionWhilePlaying()
+    stateLock.lock()
+    let s = snap
+    stateLock.unlock()
+    if s.wantsPlay && !s.isDestroyed {
+      if let t = renderedPosition(anchorWall: s.anchorWall, schedStartPos: s.schedStartPos, fileRate: s.fileRate, effectiveRate: s.effectiveRate) {
+        return max(0, min(s.duration, t))
+      }
+      let t = s.anchorPos + max(0, CACurrentMediaTime() - s.anchorWall) * s.effectiveRate
+      return max(0, min(s.duration, t))
     }
-    return max(0, min(duration, anchorPos))
+    return max(0, min(s.duration, s.anchorPos))
   }
 
-  private func renderedPosition() -> Double? {
+  private func renderedPosition(anchorWall: CFTimeInterval, schedStartPos: Double, fileRate: Double, effectiveRate: Double) -> Double? {
     guard let nt = node.lastRenderTime, nt.isSampleTimeValid, nt.isHostTimeValid else { return nil }
     let renderHost = AVAudioTime.seconds(forHostTime: nt.hostTime)
     // Если последний отрендеренный кадр был ДО перемотки/смены позиции — он устарел, используем anchor-время
@@ -414,7 +536,7 @@ final class FXPlayer {
     let rendered = Double(pt.sampleTime) / sr
     let nowHost = AVAudioTime.seconds(forHostTime: mach_absolute_time())
     let ahead = max(0.0, min(0.06, nowHost - renderHost))
-    return schedStartPos + rendered + ahead * rate
+    return schedStartPos + rendered + ahead * effectiveRate
   }
 
   // MARK: - Простой
@@ -439,14 +561,34 @@ final class FXPlayer {
     DispatchQueue.main.asyncAfter(deadline: .now() + seconds, execute: work)
   }
 
-  func getDuration() -> Double { duration }
-  func isPlaying() -> Bool { wantsPlay && node.isPlaying }
-  func isLoaded() -> Bool { file != nil }
+  func getDuration() -> Double {
+    stateLock.lock()
+    let d = snap.duration
+    stateLock.unlock()
+    return d
+  }
+
+  func isPlaying() -> Bool {
+    stateLock.lock()
+    let p = snap.wantsPlay && !snap.isDestroyed
+    stateLock.unlock()
+    return p
+  }
+
+  func isLoaded() -> Bool {
+    stateLock.lock()
+    let l = snap.isLoaded && !snap.isDestroyed
+    stateLock.unlock()
+    return l
+  }
 
   // MARK: - Параметры
 
   func setVolume(_ v: Float) {
-    engine.mainMixerNode.outputVolume = max(0, min(1, v))
+    let clamped = max(0, min(1, v))
+    onMain {
+      self.engine.mainMixerNode.outputVolume = clamped
+    }
   }
 
   func setRate(_ r: Double) {
@@ -456,6 +598,7 @@ final class FXPlayer {
       self.anchorWall = CACurrentMediaTime()
       self.rate = max(0.25, min(4.0, r))
       self.timePitch.rate = Float(self.rate)
+      self.syncSnapshot()
     }
   }
 
@@ -468,7 +611,11 @@ final class FXPlayer {
   /// time-pitch — самый «дорогой» узел цепочки. Когда темп/тон не меняются (нет Slowed / Speed Up / подгона BPM) — обходим его.
   func setTempoProcessing(_ on: Bool) {
     onMain {
+      if self.timePitch.bypass == !on { return }
+      self.anchorPos = self.currentTime()
+      self.anchorWall = CACurrentMediaTime()
       self.timePitch.bypass = !on
+      self.syncSnapshot()
     }
   }
 
@@ -501,6 +648,25 @@ final class FXPlayer {
       self.pendingBeatIsolate = b
       if let au = self.mashupUnit?.auAudioUnit as? MashupStemAU {
         au.setMashupMode(vocalIsolate: v, beatIsolate: b)
+      }
+      // Если MashupStemAU догрузился уже во время воспроизведения и ещё не врезан в граф — врезаем при первом активном использовании
+      if (v > 0.001 || b > 0.001), self.mashupUnit != nil, !self.lastMashupAttached,
+         let f = self.file, f.processingFormat.channelCount == 2 {
+        let pos = self.currentTime()
+        let was = self.wantsPlay
+        if self.engine.isRunning { self.engine.stop() }
+        self.connectSource(format: f.processingFormat)
+        if was {
+          self.engineIdlePaused = false
+          self.needsReschedule = false
+          self.startEngineIfNeeded()
+          self.schedule(from: pos)
+          self.beginPlayback()
+          self.applyTapState()
+        } else {
+          self.needsReschedule = true
+          self.engineIdlePaused = true
+        }
       }
     }
   }
@@ -590,7 +756,7 @@ final class FXPlayer {
         let n = Int(buffer.frameLength)
         if n == 0 { return }
         self.tapLock.lock()
-        guard let cb = self.onSamples else {
+        guard let cb = self.onSamplesHandler else {
           self.tapLock.unlock()
           return
         }
@@ -615,7 +781,14 @@ final class FXPlayer {
   // MARK: - Уничтожение
 
   func destroy() {
+    invalidatePendingLoad()
+    stateLock.lock()
+    snap.isDestroyed = true
+    snap.wantsPlay = false
+    snap.isLoaded = false
+    stateLock.unlock()
     onMain {
+      self.isDestroyed = true
       self.cancelIdlePause()
       self.wantsPlay = false
       self.generation += 1
@@ -629,8 +802,9 @@ final class FXPlayer {
       self.file = nil
       self.onEnded = nil
       self.tapLock.lock()
-      self.onSamples = nil
+      self.onSamplesHandler = nil
       self.tapLock.unlock()
+      self.syncSnapshot()
     }
   }
 }

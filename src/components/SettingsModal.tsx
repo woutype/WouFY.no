@@ -13,6 +13,7 @@ import {
   Switch,
   Text,
   View,
+  useWindowDimensions,
 } from 'react-native';
 import { BlurView } from 'expo-blur';
 import Slider from '@react-native-community/slider';
@@ -45,7 +46,6 @@ interface Props {
   onCheckUpdate?: () => Promise<UpdateInfo>;
 }
 
-const SHEET_H = 760;
 const TRACK = { false: 'rgba(255,255,255,0.14)', true: 'rgba(255,255,255,0.55)' };
 
 /** Плавное раскрытие/сворачивание вложенных блоков */
@@ -89,9 +89,9 @@ const LiveSlider: React.FC<{
           onChange(x);
           Haptics.selectionAsync();
         }}
-        minimumTrackTintColor="#FFFFFF"
+        minimumTrackTintColor={colors.accent}
         maximumTrackTintColor="rgba(255,255,255,0.18)"
-        thumbTintColor="#FFFFFF"
+        thumbTintColor={colors.accent}
       />
     </View>
   );
@@ -113,7 +113,7 @@ const ToggleRow: React.FC<{ title: string; desc?: string; value: boolean; onChan
   </View>
 );
 
-export const SettingsModal: React.FC<Props> = ({
+export const SettingsModal: React.FC<Props> = React.memo(({
   visible,
   settings,
   onUpdateSettings,
@@ -129,9 +129,12 @@ export const SettingsModal: React.FC<Props> = ({
   updateInfo,
   onCheckUpdate,
 }) => {
+  const { height: winH } = useWindowDimensions();
+  const sheetOffRef = useRef(winH + 100);
+  sheetOffRef.current = winH + 100;
   const [render, setRender] = useState(visible);
   const network = useNetworkSettings();
-  const y = useRef(new Animated.Value(SHEET_H + 100)).current;
+  const y = useRef(new Animated.Value(winH + 100)).current;
   const fade = useRef(new Animated.Value(0)).current;
   const [scanning, setScanning] = useState(false);
   const [scanNote, setScanNote] = useState('');
@@ -147,14 +150,14 @@ export const SettingsModal: React.FC<Props> = ({
     if (visible) {
       setRender(true);
       getStorageStats().then(setStorageInfo).catch(() => {});
-      y.setValue(SHEET_H + 100);
+      y.setValue(sheetOffRef.current);
       Animated.parallel([
         Animated.spring(y, { toValue: 0, useNativeDriver: true, damping: 26, stiffness: 230, mass: 1, overshootClamping: true }),
         Animated.timing(fade, { toValue: 1, duration: 240, easing: Easing.out(Easing.quad), useNativeDriver: true }),
       ]).start();
     } else if (render) {
       Animated.parallel([
-        Animated.timing(y, { toValue: SHEET_H + 100, duration: 240, easing: Easing.in(Easing.cubic), useNativeDriver: true }),
+        Animated.timing(y, { toValue: sheetOffRef.current, duration: 240, easing: Easing.in(Easing.cubic), useNativeDriver: true }),
         Animated.timing(fade, { toValue: 0, duration: 220, useNativeDriver: true }),
       ]).start(({ finished }) => finished && setRender(false));
     }
@@ -173,10 +176,13 @@ export const SettingsModal: React.FC<Props> = ({
       onPanResponderRelease: (_, g) => {
         if (g.dy > 90 || g.vy > 0.5) {
           Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light);
-          Animated.timing(y, { toValue: SHEET_H + 100, duration: 200, useNativeDriver: true }).start(() => onCloseRef.current());
+          Animated.timing(y, { toValue: sheetOffRef.current, duration: 200, useNativeDriver: true }).start(() => onCloseRef.current());
         } else {
           Animated.spring(y, { toValue: 0, useNativeDriver: true, damping: 22, stiffness: 260, mass: 0.9 }).start();
         }
+      },
+      onPanResponderTerminate: () => {
+        Animated.spring(y, { toValue: 0, useNativeDriver: true, damping: 22, stiffness: 260, mass: 0.9 }).start();
       },
     })
   ).current;
@@ -298,8 +304,15 @@ export const SettingsModal: React.FC<Props> = ({
         </Animated.View>
 
         <Animated.View style={[styles.sheet, { transform: [{ translateY: y }] }]}>
-          <BlurView intensity={80} tint="dark" style={StyleSheet.absoluteFill} />
-          <View style={[StyleSheet.absoluteFill, { backgroundColor: 'rgba(18,18,20,0.72)' }]} />
+          {Platform.OS === 'ios' ? (
+            <BlurView intensity={80} tint="dark" style={StyleSheet.absoluteFill} />
+          ) : null}
+          <View
+            style={[
+              StyleSheet.absoluteFill,
+              { backgroundColor: Platform.OS === 'ios' ? 'rgba(18,18,20,0.72)' : 'rgba(16,16,20,0.95)' },
+            ]}
+          />
 
           <View {...pan.panHandlers} style={styles.grabArea}>
             <View style={styles.grabber} />
@@ -674,7 +687,7 @@ export const SettingsModal: React.FC<Props> = ({
       </View>
     </Modal>
   );
-};
+});
 
 const styles = StyleSheet.create({
   overlay: { flex: 1, justifyContent: 'flex-end' },
@@ -701,7 +714,7 @@ const styles = StyleSheet.create({
   pillText: { ...type.body, fontWeight: '600', color: colors.text },
   link: { ...type.body, fontWeight: '700', color: colors.text },
   note: { ...type.caption, fontSize: 12, color: colors.text3, marginTop: 8, lineHeight: 17 },
-  updateDotInline: { width: 8, height: 8, borderRadius: 4, backgroundColor: '#34C759' },
+  updateDotInline: { width: 8, height: 8, borderRadius: 4, backgroundColor: colors.success },
   updateBtn: {
     paddingHorizontal: 16,
     height: 36,

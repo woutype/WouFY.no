@@ -16,6 +16,14 @@
       "tintColor": "1ED760",
       "versions": [
         {
+          "version": "1.4.2",
+          "date": "2026-12-10",
+          "downloadURL": "https://github.com/woutype/WouFY.no/releases/download/v1.4.2/woufy.ipa",
+          "apkDownloadURL": "https://github.com/woutype/WouFY.no/releases/download/v1.4.2/woufy.apk",
+          "localizedDescription": "Глубокий аудит и оптимизация всего приложения: потокобезопасный Swift-модуль под Xcode 26 / Swift 6.2, устранение гонок при быстром перелистывании, паузе, повторе и DJ-мэшапе, нулевая фоновая нагрузка Music Haptics и таймеров, защита кэша загрузок и обложек, ускорение DSP/LRC и рендера React, единый скруглённый стеклянный UI без конфликтов жестов",
+          "size": 12620000
+        },
+        {
           "version": "1.4.1",
           "date": "2026-12-10",
           "downloadURL": "https://github.com/woutype/WouFY.no/releases/download/v1.4.1/woufy.ipa",

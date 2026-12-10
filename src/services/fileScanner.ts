@@ -1,12 +1,11 @@
 import * as FileSystem from 'expo-file-system/legacy';
 import { parseAudioTags } from './id3Parser';
-import { loadCachedTracks, saveCachedTracks, pruneDeletedTrackState, DATA_DIR, LEGACY_DIR, ensureDataDir, normalizeTrackId, resolveTrackUri } from './library';
+import { loadCachedTracks, saveCachedTracks, pruneDeletedTrackState, DATA_DIR, ensureDataDir, normalizeTrackId, resolveTrackUri } from './library';
 import { AudioExtension, TrackFile } from '../types';
 import { WoufyFX } from '../../modules/woufy-fx';
 import { cleanupOrphanCovers, cleanupOrphanLyrics, cleanupTrash, cleanupTempCache } from './storageService';
 import { cachePathFor } from './lyrics';
 import { isUserCover, needsThumb, THUMB_PX } from './artwork';
-import { seedExpoGoTestTracks } from './devTestTracks';
 
 /** Основная папка для музыки (пользователь может класть треки и сюда, и прямо в корень WouFY.no) */
 export const MUSIC_DIR_NAME = 'Music';
@@ -127,6 +126,7 @@ export interface ScanResult {
 const collator = new Intl.Collator('ru', { numeric: true, sensitivity: 'base' });
 
 let scanning: Promise<ScanResult> | null = null;
+let gcTimer: ReturnType<typeof setTimeout> | null = null;
 
 /**
  * МГНОВЕННЫЙ показ библиотеки (архитектура Spotify Local Files).
@@ -167,8 +167,14 @@ function quickTrack(f: RawFoundFile, id: string, ext: AudioExtension, lrcUri?: s
 }
 
 async function doScan(): Promise<ScanResult> {
+  if (gcTimer) {
+    clearTimeout(gcTimer);
+    gcTimer = null;
+  }
   await ensureAppFolders();
   if (__DEV__ && !WoufyFX) {
+    // eslint-disable-next-line @typescript-eslint/no-var-requires
+    const { seedExpoGoTestTracks } = require('./devTestTracks') as typeof import('./devTestTracks');
     await seedExpoGoTestTracks(musicDir());
   }
 
@@ -261,8 +267,13 @@ async function doScan(): Promise<ScanResult> {
     let ext = (extMatch ? extMatch[1].toLowerCase() : 'mp3') as string;
     if (ext === 'aif') ext = 'aiff';
 
-    tracks.push(quickTrack(f, id, ext as AudioExtension, hasLrc ? lrcUri : undefined));
-    added++;
+    const fresh = quickTrack(f, id, ext as AudioExtension, hasLrc ? lrcUri : undefined);
+    if (cached && isUserCover(cached.artworkUri)) {
+      fresh.artworkUri = cached.artworkUri;
+      fresh.thumbDone = true;
+    }
+    tracks.push(fresh);
+    if (!cached) added++;
     untagged++;
   }
 
@@ -273,10 +284,10 @@ async function doScan(): Promise<ScanResult> {
   if (added > 0 || removed > 0) saveCachedTracks(tracks);
 
   // Автоматическая сборка мусора (отложена на 4 сек, чтобы не замедлять старт приложения):
-  // гарантируем, что на диске остаются ТОЛЬКО обложки существующих треков,
-  // а корзина .Trash и временные кэши очищаются без бесконечного накопления
-  // (сиротские обложки чистит enrichTracks после того, как миниатюры дописаны — иначе свежие файлы попали бы под удаление)
-  setTimeout(() => {
+  // отменяемый таймер гарантирует, что устаревший скан никогда не удалит данные свежедобавленных треков
+  if (gcTimer) clearTimeout(gcTimer);
+  gcTimer = setTimeout(() => {
+    gcTimer = null;
     const validIds = new Set(tracks.map((t) => t.id));
     const activeLrcNames = new Set(
       tracks.map((t) => cachePathFor(t).split('/').pop()).filter((n): n is string => Boolean(n))
@@ -339,11 +350,11 @@ export async function enrichTracks(
     const coversDir = `${DATA_DIR}covers/`;
     const useNative = Boolean(WoufyFX?.nativeExtractMetadata);
     const BATCH = useNative ? 32 : 8;
-    const nativeMetaOk = new Set<string>();
 
     /** Лёгкие миниатюры (JPEG ~192px, имя = хэш содержимого → общий файл на альбом). Текст к этому моменту уже на экране. */
     const thumbPass = async (list: TrackFile[]) => {
       if (list.length === 0) return;
+      const nativeThumbOk = new Set<string>();
       if (WoufyFX?.nativeExtractThumbnails) {
         const TB = 16;
         for (let j = 0; j < list.length; j += TB) {
@@ -357,6 +368,7 @@ export async function enrichTracks(
             );
             const found = new Map(res.map((r) => [r.id, r.artworkUri]));
             const upd = chunk.map((t) => {
+              nativeThumbOk.add(t.id);
               const cur = all.get(t.id) ?? t;
               const art = found.get(t.id);
               return { ...cur, artworkUri: art ?? cur.artworkUri, thumbDone: true };
@@ -372,10 +384,10 @@ export async function enrichTracks(
         }
       }
 
-      // JS fallback только для треков, для которых нативное извлечение не запускалось или завершилось ошибкой
+      // JS fallback для треков, для которых нативное извлечение миниатюр не запускалось или завершилось ошибкой
       const missing = list.filter((t) => {
         const cur = all.get(t.id);
-        return !cur?.artworkUri && !cur?.thumbDone && !nativeMetaOk.has(t.id);
+        return !cur?.artworkUri && !cur?.thumbDone && !nativeThumbOk.has(t.id);
       });
       if (missing.length > 0) {
         for (const t of missing) {
@@ -419,7 +431,6 @@ export async function enrichTracks(
           const metaMap = new Map(rawMetas.map((m) => [m.id, m]));
 
           done = batch.map((t) => {
-            nativeMetaOk.add(t.id);
             const meta = metaMap.get(t.id);
             const baseName = t.filename.replace(/\.[^/.]+$/, '');
             const fb = parseName(baseName);

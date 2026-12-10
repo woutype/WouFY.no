@@ -8,7 +8,7 @@ export interface WoufyFXNative {
   load(id: string, uri: string): Promise<number>;
   loadAndPlay?(id: string, uri: string, seekTo: number): Promise<number>;
   play(id: string): Promise<void>;
-  pause(id: string): Promise<void>;
+  pause(id: string): void | Promise<void>;
   seek(id: string, seconds: number): Promise<void>;
   getTime(id: string): number;
   getDuration(id: string): number;

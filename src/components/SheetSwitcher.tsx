@@ -3,6 +3,7 @@ import {
   Animated,
   LayoutChangeEvent,
   PanResponder,
+  Platform,
   StyleSheet,
   Text,
   View,
@@ -27,7 +28,7 @@ const CIRC_SIZE = 76;
 const PAD = 6;
 const SHARE_THRESHOLD = -120;
 
-export const SheetSwitcher: React.FC<Props> = ({ onOpenQueue, onOpenLyrics, onShareTrack }) => {
+export const SheetSwitcher: React.FC<Props> = React.memo(({ onOpenQueue, onOpenLyrics, onShareTrack }) => {
   const { width: screenWidth, height: screenHeight } = useWindowDimensions();
   const [width, setWidth] = useState(300);
   const maxTravel = useRef(100);
@@ -210,23 +211,32 @@ export const SheetSwitcher: React.FC<Props> = ({ onOpenQueue, onOpenLyrics, onSh
 
   return (
     <View style={{ position: 'relative', width: '100%', alignItems: 'center' }}>
-      {/* 1. Полноэкранное размытие фона при вытягивании ползунка вверх: с запасом по ширине и высоте, без швов и срезов */}
-      <Animated.View
-        pointerEvents="none"
-        style={[
-          styles.backdropOverlay,
-          {
-            width: screenWidth * 2,
-            height: screenHeight * 3,
-            top: -screenHeight * 1.5,
-            left: -screenWidth * 0.5,
-            opacity: backdropOpacity,
-          },
-        ]}
-      >
-        <BlurView intensity={65} tint="dark" style={StyleSheet.absoluteFill} />
-        <View style={[StyleSheet.absoluteFill, { backgroundColor: 'rgba(0, 0, 0, 0.65)' }]} />
-      </Animated.View>
+      {/* 1. Полноэкранное размытие фона: монтируем ТОЛЬКО во время жеста Share (не тратим GPU BlurView в покое) */}
+      {shareActive && (
+        <Animated.View
+          pointerEvents="none"
+          style={[
+            styles.backdropOverlay,
+            {
+              width: screenWidth * 2,
+              height: screenHeight * 3,
+              top: -screenHeight * 1.5,
+              left: -screenWidth * 0.5,
+              opacity: backdropOpacity,
+            },
+          ]}
+        >
+          {Platform.OS === 'ios' ? (
+            <BlurView intensity={65} tint="dark" style={StyleSheet.absoluteFill} />
+          ) : null}
+          <View
+            style={[
+              StyleSheet.absoluteFill,
+              { backgroundColor: Platform.OS === 'ios' ? 'rgba(0, 0, 0, 0.65)' : 'rgba(8, 8, 12, 0.88)' },
+            ]}
+          />
+        </Animated.View>
+      )}
 
       {/* 2. Всплывающая подсказка над ползунком при движении вверх */}
       <Animated.View
@@ -294,9 +304,9 @@ export const SheetSwitcher: React.FC<Props> = ({ onOpenQueue, onOpenLyrics, onSh
               height: thumbHeight,
               borderRadius: thumbRadius,
               transform: [{ translateX: x }, { translateY: y }],
-              backgroundColor: shareReady ? '#FFFFFF' : 'rgba(255, 255, 255, 0.16)',
-              borderColor: shareReady ? '#FFFFFF' : 'rgba(255, 255, 255, 0.28)',
-              shadowColor: shareReady ? '#FFFFFF' : '#000',
+              backgroundColor: shareReady ? colors.accent : 'rgba(255, 255, 255, 0.16)',
+              borderColor: shareReady ? colors.accent : 'rgba(255, 255, 255, 0.28)',
+              shadowColor: shareReady ? colors.accent : '#000',
               shadowOpacity: shareReady ? 0.45 : 0.25,
               shadowRadius: shareReady ? 18 : 6,
               elevation: 8,
@@ -339,7 +349,7 @@ export const SheetSwitcher: React.FC<Props> = ({ onOpenQueue, onOpenLyrics, onSh
       </View>
     </View>
   );
-};
+});
 
 const styles = StyleSheet.create({
   backdropOverlay: {
@@ -381,11 +391,8 @@ const styles = StyleSheet.create({
   tooltipGlass: {
     paddingHorizontal: 16,
     paddingVertical: 7,
-    borderWidth: 1,
-    borderColor: 'rgba(255, 255, 255, 0.12)',
   },
   tooltipGlassReady: {
-    borderColor: 'rgba(255, 255, 255, 0.45)',
     backgroundColor: 'rgba(255, 255, 255, 0.12)',
   },
   tooltipInner: {

@@ -34,7 +34,6 @@ export interface PersistedState {
   repeat?: RepeatMode;
   volume?: number;
   lastTrackId?: string;
-  samplesSeeded?: boolean;
   /** смещение синхро-текста для конкретного трека, сек */
   lyricsOffset?: Record<string, number>;
   /** пользовательский URL бэкенда скачивания (переопределяет EXPO_PUBLIC_DOWNLOAD_API_URL) */
@@ -64,6 +63,13 @@ export function normalizeTrackId(idOrUri: string): string {
   // В Expo Go documentDirectory заканчивается на ExponentExperienceData/<scope>/<slug>/ —
   // убираем этот префикс, если он остался от старого кэша или другого контейнера
   clean = clean.replace(/^ExponentExperienceData\/[^/]+\/[^/]+\//, '');
+  if (clean.includes('%')) {
+    try {
+      clean = decodeURIComponent(clean);
+    } catch {
+      /* оставляем как есть при некорректной %-последовательности */
+    }
+  }
   return clean.replace(/^\.?\/+/, '');
 }
 
@@ -96,7 +102,25 @@ const TRACKS_CACHE_VERSION = 6;
 
 let cache: PersistedState = {};
 let loaded = false;
+let loadPromise: Promise<PersistedState> | null = null;
 let writeTimer: ReturnType<typeof setTimeout> | null = null;
+let stateWriteChain: Promise<void> = Promise.resolve();
+let tracksWriteChain: Promise<void> = Promise.resolve();
+
+async function writeAtomic(target: string, content: string): Promise<void> {
+  const tmp = `${target}.tmp_${Date.now()}`;
+  try {
+    await FileSystem.writeAsStringAsync(tmp, content);
+    await FileSystem.moveAsync({ from: tmp, to: target });
+  } catch {
+    try {
+      await FileSystem.deleteAsync(tmp, { idempotent: true });
+    } catch {
+      /* ignore */
+    }
+    await FileSystem.writeAsStringAsync(target, content);
+  }
+}
 
 export async function ensureDataDir(): Promise<void> {
   try {
@@ -122,23 +146,35 @@ async function readJson<T>(path: string): Promise<T | undefined> {
 
 export async function loadState(): Promise<PersistedState> {
   if (loaded) return cache;
-  await ensureDataDir();
-  // новая папка → старая скрытая `.woufy` (миграция)
-  const fresh = await readJson<PersistedState>(FILE);
-  if (fresh) cache = fresh;
-  else {
-    const legacy = await readJson<PersistedState>(`${LEGACY_DIR}state.json`);
-    cache = legacy ?? {};
-    if (legacy) {
-      try {
-        await FileSystem.writeAsStringAsync(FILE, JSON.stringify(cache));
-      } catch {
-        /* необязательно */
+  if (loadPromise) return loadPromise;
+  loadPromise = (async () => {
+    await ensureDataDir();
+    // новая папка → старая скрытая `.woufy` (миграция)
+    const fresh = await readJson<PersistedState>(FILE);
+    let fromDisk: PersistedState = {};
+    if (fresh) {
+      fromDisk = fresh;
+    } else {
+      const legacy = await readJson<PersistedState>(`${LEGACY_DIR}state.json`);
+      fromDisk = legacy ?? {};
+      if (legacy) {
+        try {
+          await writeAtomic(FILE, JSON.stringify(fromDisk));
+        } catch {
+          /* необязательно */
+        }
       }
     }
+    // Сохраняем патчи, сделанные до завершения loadState()
+    cache = { ...fromDisk, ...cache };
+    loaded = true;
+    return cache;
+  })();
+  try {
+    return await loadPromise;
+  } finally {
+    loadPromise = null;
   }
-  loaded = true;
-  return cache;
 }
 
 export function getState(): PersistedState {
@@ -156,12 +192,16 @@ export async function flushState() {
     clearTimeout(writeTimer);
     writeTimer = null;
   }
-  try {
-    await ensureDataDir();
-    await FileSystem.writeAsStringAsync(FILE, JSON.stringify(cache));
-  } catch (e) {
-    console.warn('[library] state save failed', e);
-  }
+  const snapshot = JSON.stringify(cache);
+  stateWriteChain = stateWriteChain
+    .then(async () => {
+      await ensureDataDir();
+      await writeAtomic(FILE, snapshot);
+    })
+    .catch((e) => {
+      console.warn('[library] state save failed', e);
+    });
+  return stateWriteChain;
 }
 
 /** Загрузка закэшированного списка треков с метаданными (мгновенно при старте) */
@@ -200,23 +240,27 @@ export async function loadCachedTracks(): Promise<TrackFile[]> {
   return [];
 }
 
-/** Сохранение списка треков в постоянный кэш */
+/** Сохранение списка треков в постоянный кэш (сериализованная атомарная запись) */
 export async function saveCachedTracks(tracks: TrackFile[]): Promise<void> {
-  try {
-    await ensureDataDir();
-    const cleanTracks = tracks.map((t) => {
-      const id = normalizeTrackId(t.id || t.uri || t.filename);
-      const uri = resolveTrackUri(id);
-      return {
-        ...t,
-        id,
-        uri,
-      };
+  const cleanTracks = tracks.map((t) => {
+    const id = normalizeTrackId(t.id || t.uri || t.filename);
+    const uri = resolveTrackUri(id);
+    return {
+      ...t,
+      id,
+      uri,
+    };
+  });
+  const payload = JSON.stringify({ v: TRACKS_CACHE_VERSION, tracks: cleanTracks });
+  tracksWriteChain = tracksWriteChain
+    .then(async () => {
+      await ensureDataDir();
+      await writeAtomic(TRACKS_CACHE_FILE, payload);
+    })
+    .catch((e) => {
+      console.warn('[library] failed to save cached tracks:', e);
     });
-    await FileSystem.writeAsStringAsync(TRACKS_CACHE_FILE, JSON.stringify({ v: TRACKS_CACHE_VERSION, tracks: cleanTracks }));
-  } catch (e) {
-    console.warn('[library] failed to save cached tracks:', e);
-  }
+  return tracksWriteChain;
 }
 
 /** Удаляет из state.json записи (bpm, lyricsOffset, order, lastTrackId) для треков, которых больше нет */

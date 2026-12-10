@@ -4,7 +4,7 @@ import { TrackFile } from '../types';
 import { splitArtists } from './queueOrder';
 import { isInternetAccessEnabled } from './networkAccess';
 
-const AVATARS_FILE = `${DATA_DIR}artist_avatars_v7.json`;
+const AVATARS_FILE = `${DATA_DIR}artist_avatars_v8.json`;
 const AVATARS_IMG_DIR = `${DATA_DIR}artist_avatars/`;
 
 const SAFARI_UA =
@@ -141,9 +141,14 @@ function isValidArtistPortraitUrl(url: string | undefined | null): url is string
 }
 
 function normalizeApplePortraitSize(url: string): string {
-  return url
-    .replace(/\\\//g, '/')
-    .replace(/\/(\d+x\d+|\{w\}x\{h\})[^/"'\s]*(\.(jpg|jpeg|png|webp))$/i, '/500x500bb.jpg');
+  const clean = url.replace(/\\\//g, '/').split(/[?#]/)[0];
+  if (/\/(\d+x\d+|\{w\}x\{h\})[^/]*\.(jpg|jpeg|png|webp)$/i.test(clean)) {
+    return clean.replace(/\/(\d+x\d+|\{w\}x\{h\})[^/]*\.(jpg|jpeg|png|webp)$/i, '/500x500bb.jpg');
+  }
+  if (/\.(jpg|jpeg|png|webp)$/i.test(clean)) {
+    return `${clean}/500x500bb.jpg`;
+  }
+  return clean;
 }
 
 function findArtistTracks(artistNorm: string, tracks?: TrackFile[]): TrackFile[] {
@@ -233,8 +238,9 @@ async function extractAppleMusicPortrait(artistLinkUrl: string): Promise<string 
     if (!res.ok) return null;
     const html = (await res.text()).replace(/\\\//g, '/');
 
+    // Жадный матч до закрывающей кавычки/пробела (важно: внутри URL часто есть file_cropped.png/500x500bb.jpg!)
     const amcMatches = html.match(
-      /https:\/\/is\d+-ssl\.mzstatic\.com\/image\/thumb\/AMCArtistImages\d*\/[^"'\s<>\\]+?(?:\.(?:jpg|jpeg|png|webp)|\{w\}x\{h\}[^"'\s<>\\]*\.(?:jpg|jpeg|png|webp))/gi
+      /https:\/\/is\d+-ssl\.mzstatic\.com\/image\/thumb\/AMCArtistImages\d*\/[^"'\s<>\\]+/gi
     );
     if (amcMatches) {
       for (const m of amcMatches) {
@@ -252,7 +258,7 @@ async function extractAppleMusicPortrait(artistLinkUrl: string): Promise<string 
     }
 
     const featMatch = html.match(
-      /https:\/\/is\d+-ssl\.mzstatic\.com\/image\/thumb\/Features\d*\/[^"'\s<>\\]+?(?:\.(?:jpg|jpeg|png|webp)|\{w\}x\{h\}[^"'\s<>\\]*\.(?:jpg|jpeg|png|webp))/i
+      /https:\/\/is\d+-ssl\.mzstatic\.com\/image\/thumb\/Features\d*\/[^"'\s<>\\]+/i
     );
     if (featMatch?.[0]) {
       const candidate = normalizeApplePortraitSize(featMatch[0]);
@@ -334,7 +340,7 @@ async function findAudioDbPortrait(clean: string): Promise<string | null> {
 }
 
 /** 4. Deezer API */
-async function findDeezerArtistPortrait(clean: string, sampleTitle?: string): Promise<string | null> {
+async function findDeezerArtistPortrait(clean: string): Promise<string | null> {
   const cleanNorm = normCompare(clean);
   try {
     const deezerUrl = `https://api.deezer.com/search/artist?q=${encodeURIComponent(clean)}&limit=15`;
@@ -353,8 +359,24 @@ async function findDeezerArtistPortrait(clean: string, sampleTitle?: string): Pr
   } catch {
     // ignore
   }
-  void sampleTitle;
   return null;
+}
+
+const MAX_MEMORY_CACHE = 200;
+
+function setMemoryCache(key: string, val: string) {
+  memoryCache.delete(key);
+  memoryCache.set(key, val);
+  if (memoryCache.size > MAX_MEMORY_CACHE) {
+    const oldest = memoryCache.keys().next().value;
+    if (oldest !== undefined) memoryCache.delete(oldest);
+  }
+}
+
+function rebaseAvatarPath(uri: string): string {
+  if (!uri.startsWith('file://')) return uri;
+  const fileName = uri.split('/').pop();
+  return fileName ? `${AVATARS_IMG_DIR}${fileName}` : uri;
 }
 
 export function initArtistAvatars(): Promise<void> {
@@ -362,10 +384,6 @@ export function initArtistAvatars(): Promise<void> {
   if (initPromise) return initPromise;
 
   initPromise = (async () => {
-    for (const [k, v] of Object.entries(VERIFIED_ARTIST_AVATARS)) {
-      memoryCache.set(k, v);
-    }
-
     try {
       const info = await FileSystem.getInfoAsync(AVATARS_FILE);
       if (info.exists) {
@@ -373,8 +391,8 @@ export function initArtistAvatars(): Promise<void> {
         const parsed = JSON.parse(raw);
         if (parsed && typeof parsed === 'object') {
           for (const [k, v] of Object.entries(parsed)) {
-            if (typeof v === 'string' && isValidArtistPortraitUrl(v) && !VERIFIED_ARTIST_AVATARS[k]) {
-              memoryCache.set(k, v);
+            if (typeof v === 'string' && isValidArtistPortraitUrl(v)) {
+              setMemoryCache(k, rebaseAvatarPath(v));
             }
           }
         }
@@ -410,18 +428,19 @@ function scheduleSave(): void {
 export function getCachedArtistAvatar(artist: string): string | null {
   const norm = normalizeArtist(artist);
   if (!norm) return null;
-  const verified = VERIFIED_ARTIST_AVATARS[norm];
-  if (verified) return verified;
   const val = memoryCache.get(norm);
-  return val && val.length > 0 ? val : null;
+  if (val && val.length > 0) {
+    if (val.startsWith('file://') || isInternetAccessEnabled()) return val;
+    return null;
+  }
+  const verified = VERIFIED_ARTIST_AVATARS[norm];
+  if (verified && isInternetAccessEnabled()) return verified;
+  return null;
 }
 
 export async function getArtistAvatar(artist: string, tracks?: TrackFile[]): Promise<string | null> {
   const norm = normalizeArtist(artist);
   if (!norm) return null;
-
-  const verified = VERIFIED_ARTIST_AVATARS[norm];
-  if (verified) return verified;
 
   await initArtistAvatars();
 
@@ -431,13 +450,30 @@ export async function getArtistAvatar(artist: string, tracks?: TrackFile[]): Pro
       const info = await FileSystem.getInfoAsync(cached).catch(() => null);
       if (info?.exists) return cached;
       memoryCache.delete(norm);
-    } else {
+    } else if (isInternetAccessEnabled()) {
       return cached;
+    } else {
+      return null;
     }
   }
 
+  const verified = VERIFIED_ARTIST_AVATARS[norm];
+  if (verified) {
+    if (!isInternetAccessEnabled()) return null;
+    const local = await cachePortraitLocally(norm, verified);
+    setMemoryCache(norm, local);
+    scheduleSave();
+    return local;
+  }
+
+  const now = Date.now();
   const lastFail = failedAt.get(norm);
-  if (lastFail && Date.now() - lastFail < FAIL_TTL_MS) return null;
+  if (lastFail && now - lastFail < FAIL_TTL_MS) return null;
+  if (failedAt.size > 100) {
+    for (const [k, ts] of failedAt.entries()) {
+      if (now - ts >= FAIL_TTL_MS) failedAt.delete(k);
+    }
+  }
 
   const existing = inFlight.get(norm);
   if (existing) return existing;
@@ -453,7 +489,7 @@ export async function getArtistAvatar(artist: string, tracks?: TrackFile[]): Pro
     const saveAndReturn = async (remoteUrl: string) => {
       failedAt.delete(norm);
       const stored = await cachePortraitLocally(norm, remoteUrl);
-      memoryCache.set(norm, stored);
+      setMemoryCache(norm, stored);
       scheduleSave();
       return stored;
     };
@@ -473,7 +509,7 @@ export async function getArtistAvatar(artist: string, tracks?: TrackFile[]): Pro
     // 2. Запасные источники: TheAudioDB + Deezer
     const [audioDbPic, deezerPic] = await Promise.all([
       findAudioDbPortrait(clean).catch(() => null),
-      findDeezerArtistPortrait(clean, sampleTitle).catch(() => null),
+      findDeezerArtistPortrait(clean).catch(() => null),
     ]);
     if (isValidArtistPortraitUrl(audioDbPic)) return saveAndReturn(audioDbPic);
     if (isValidArtistPortraitUrl(deezerPic)) return saveAndReturn(deezerPic);

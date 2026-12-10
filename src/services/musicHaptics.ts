@@ -2,6 +2,7 @@ import { Platform } from 'react-native';
 import * as Haptics from 'expo-haptics';
 import { sampleBus } from './sampleBus';
 import { WoufyFX } from '../../modules/woufy-fx';
+import { isAppActive, onAppActiveChange } from './appActive';
 
 /**
  * Тактильный отклик под музыку без 200 мс отставания:
@@ -61,6 +62,8 @@ class Stat {
 
 class MusicHaptics {
   private unsub: (() => void) | null = null;
+  private appUnsub: (() => void) | null = null;
+  private desiredEnabled = false;
   private enabled = false;
   private native = false;
   private getPos: (() => number) | null = null;
@@ -120,6 +123,19 @@ class MusicHaptics {
   }
 
   setEnabled(on: boolean) {
+    this.desiredEnabled = on;
+    if (on && !this.appUnsub) {
+      this.appUnsub = onAppActiveChange((active) => {
+        this.applyRunningState(this.desiredEnabled && active);
+      });
+    } else if (!on && this.appUnsub) {
+      this.appUnsub();
+      this.appUnsub = null;
+    }
+    this.applyRunningState(on && isAppActive());
+  }
+
+  private applyRunningState(on: boolean) {
     if (on === this.enabled) return;
     this.enabled = on;
     if (on) {

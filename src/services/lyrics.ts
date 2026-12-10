@@ -302,13 +302,16 @@ async function ensureCacheDir() {
   }
 }
 
-export function cachePathFor(track: TrackFile): string {
-  const safeId = (track.id || `${track.artist}_${track.title}`).replace(/[^a-zA-Z0-9_\u0400-\u04FF]/g, '_');
-  return `${CACHE_DIR}${safeId}.lrc`;
+function hashTrackKey(str: string): string {
+  let h = 5381;
+  for (let i = 0; i < str.length; i++) h = ((h << 5) + h + str.charCodeAt(i)) | 0;
+  return (h >>> 0).toString(36);
 }
 
-export function lrcPathFor(track: TrackFile): string {
-  return track.uri.replace(/\.[^/.]+$/, '.lrc');
+export function cachePathFor(track: TrackFile): string {
+  const raw = track.id || `${track.artist}_${track.title}`;
+  const prefix = raw.replace(/[^a-zA-Z0-9_\u0400-\u04FF]/g, '_').slice(0, 48);
+  return `${CACHE_DIR}${prefix}_${hashTrackKey(raw)}.lrc`;
 }
 
 /** Очистка названий трека и исполнителя от мусора для точного поиска */
@@ -418,6 +421,10 @@ function lyricsOverlap(a: string, b: string): number {
   return inter / Math.min(sa.size, sb.size);
 }
 
+const onlineInFlight = new Map<string, Promise<OnlineLyrics | null>>();
+const onlineFailedAt = new Map<string, number>();
+const ONLINE_FAIL_TTL_MS = 5 * 60 * 1000;
+
 /**
  * Поиск текста в базе LRCLIB. Несколько запросов (точный по тегам, поиск «артист название», поиск по полям, только название),
  * кандидаты оцениваются по длительности, названию и артисту; берётся лучший, а не первый попавшийся.
@@ -427,59 +434,74 @@ export async function fetchOnlineLyrics(track: TrackFile, duration: number): Pro
   const { cleanTitle, cleanArtist } = cleanQuery(track.title, track.artist);
   if (!cleanTitle) return null;
   const dur = duration > 0 ? duration : 0;
+  const reqKey = `${track.id}|${Math.round(dur / 5)}`;
 
-  const pool: LrcCandidate[] = [];
+  const failedTs = onlineFailedAt.get(reqKey);
+  if (failedTs && Date.now() - failedTs < ONLINE_FAIL_TTL_MS) return null;
 
-  // Все запросы уходят ОДНОВРЕМЕННО (раньше точный запрос ждал до 4.5 с, и только потом начинался поиск — текст находился вдвое дольше)
-  let getUrl = `https://lrclib.net/api/get?track_name=${encodeURIComponent(cleanTitle)}`;
-  if (cleanArtist) getUrl += `&artist_name=${encodeURIComponent(cleanArtist)}`;
-  if (track.album && track.album !== 'Сингл') getUrl += `&album_name=${encodeURIComponent(track.album)}`;
-  if (dur > 0) getUrl += `&duration=${Math.round(dur)}`;
-  const searches = [
-    `https://lrclib.net/api/search?q=${encodeURIComponent(cleanArtist ? `${cleanArtist} ${cleanTitle}` : cleanTitle)}`,
-    `https://lrclib.net/api/search?track_name=${encodeURIComponent(cleanTitle)}${cleanArtist ? `&artist_name=${encodeURIComponent(cleanArtist)}` : ''}`,
-  ];
-  if (cleanArtist) searches.push(`https://lrclib.net/api/search?q=${encodeURIComponent(cleanTitle)}`);
-  const [exact, ...results] = await Promise.all([lrcFetch(getUrl, 4500), ...searches.map((u) => lrcFetch(u, 6000))]);
-  if (exact && !Array.isArray(exact) && (exact.syncedLyrics || exact.plainLyrics)) pool.push(exact);
-  for (const r of results) if (Array.isArray(r)) pool.push(...r.slice(0, 25));
+  const existing = onlineInFlight.get(reqKey);
+  if (existing) return existing;
 
-  let best: LrcCandidate | null = null;
-  let bestScore = -1;
-  for (const c of pool) {
-    if (!c.syncedLyrics && !c.plainLyrics) continue;
-    let sc = scoreCandidate(c, cleanTitle, cleanArtist, dur);
-    if (sc < 0) continue;
-    if (c.syncedLyrics) sc += 0.6; // синхронизированный предпочтительнее
-    if (sc > bestScore) {
-      bestScore = sc;
-      best = c;
-    }
-  }
-  if (best) {
-    const scale = dur > 0 && best.duration && Math.abs(best.duration - dur) > 1.5 ? dur / best.duration : undefined;
-    return { synced: best.syncedLyrics || undefined, plain: best.plainLyrics || undefined, scale };
-  }
+  const task = (async (): Promise<OnlineLyrics | null> => {
+    const pool: LrcCandidate[] = [];
 
-  // Название в базе записано иначе (транслит, другой порядок слов), но это та же песня: сверяем ТЕКСТ из файла с текстом кандидатов
-  if (track.lyrics) {
-    let bestOv = 0;
-    let match: LrcCandidate | null = null;
+    let getUrl = `https://lrclib.net/api/get?track_name=${encodeURIComponent(cleanTitle)}`;
+    if (cleanArtist) getUrl += `&artist_name=${encodeURIComponent(cleanArtist)}`;
+    if (track.album && track.album !== 'Сингл') getUrl += `&album_name=${encodeURIComponent(track.album)}`;
+    if (dur > 0) getUrl += `&duration=${Math.round(dur)}`;
+    const searches = [
+      `https://lrclib.net/api/search?q=${encodeURIComponent(cleanArtist ? `${cleanArtist} ${cleanTitle}` : cleanTitle)}`,
+      `https://lrclib.net/api/search?track_name=${encodeURIComponent(cleanTitle)}${cleanArtist ? `&artist_name=${encodeURIComponent(cleanArtist)}` : ''}`,
+    ];
+    if (cleanArtist) searches.push(`https://lrclib.net/api/search?q=${encodeURIComponent(cleanTitle)}`);
+    const [exact, ...results] = await Promise.all([lrcFetch(getUrl, 4500), ...searches.map((u) => lrcFetch(u, 6000))]);
+    if (exact && !Array.isArray(exact) && (exact.syncedLyrics || exact.plainLyrics)) pool.push(exact);
+    for (const r of results) if (Array.isArray(r)) pool.push(...r.slice(0, 25));
+
+    let best: LrcCandidate | null = null;
+    let bestScore = -1;
     for (const c of pool) {
-      if (!c.syncedLyrics || c.instrumental) continue;
-      if (dur > 0 && c.duration && Math.abs(c.duration - dur) > 30) continue;
-      const ov = lyricsOverlap(track.lyrics, c.plainLyrics || c.syncedLyrics.replace(/\[[^\]]*\]/g, ' '));
-      if (ov > bestOv) {
-        bestOv = ov;
-        match = c;
+      if (!c.syncedLyrics && !c.plainLyrics) continue;
+      let sc = scoreCandidate(c, cleanTitle, cleanArtist, dur);
+      if (sc < 0) continue;
+      if (c.syncedLyrics) sc += 0.6;
+      if (sc > bestScore) {
+        bestScore = sc;
+        best = c;
       }
     }
-    if (match && bestOv >= 0.6) {
-      const scale = dur > 0 && match.duration && Math.abs(match.duration - dur) > 1.5 ? dur / match.duration : undefined;
-      return { synced: match.syncedLyrics || undefined, plain: match.plainLyrics || undefined, scale };
+    if (best) {
+      const scale = dur > 0 && best.duration && Math.abs(best.duration - dur) > 1.5 ? dur / best.duration : undefined;
+      return { synced: best.syncedLyrics || undefined, plain: best.plainLyrics || undefined, scale };
     }
+
+    if (track.lyrics) {
+      let bestOv = 0;
+      let match: LrcCandidate | null = null;
+      for (const c of pool) {
+        if (!c.syncedLyrics || c.instrumental) continue;
+        if (dur > 0 && c.duration && Math.abs(c.duration - dur) > 30) continue;
+        const ov = lyricsOverlap(track.lyrics, c.plainLyrics || c.syncedLyrics.replace(/\[[^\]]*\]/g, ' '));
+        if (ov > bestOv) {
+          bestOv = ov;
+          match = c;
+        }
+      }
+      if (match && bestOv >= 0.6) {
+        const scale = dur > 0 && match.duration && Math.abs(match.duration - dur) > 1.5 ? dur / match.duration : undefined;
+        return { synced: match.syncedLyrics || undefined, plain: match.plainLyrics || undefined, scale };
+      }
+    }
+    onlineFailedAt.set(reqKey, Date.now());
+    return null;
+  })();
+
+  onlineInFlight.set(reqKey, task);
+  try {
+    return await task;
+  } finally {
+    onlineInFlight.delete(reqKey);
   }
-  return null;
 }
 
 /**
@@ -544,18 +566,11 @@ async function loadCuratedLrc(track: TrackFile, duration = 0): Promise<LyricsDat
   const baseUri = track.uri.replace(/\.[^/.]+$/, '');
   const found =
     (await tryRead(cachePathFor(track))) ||
+    (await tryRead(`${CACHE_DIR}${safeId}.lrc`)) ||
     (await tryRead(`${LEGACY_CACHE_DIR}${safeId}.lrc`)) ||
     (track.lrcUri ? await tryRead(track.lrcUri) : null) ||
     (await tryRead(`${baseUri}.lrc`)) ||
     (await tryRead(`${baseUri}.txt`));
-  if (found) {
-    if (found.synced && !track.syncedLyrics) {
-      track.syncedLyrics = found.lines.map((l) => ({ time: l.time, text: l.text }));
-    }
-    if (!track.lyrics && found.plain.length) {
-      track.lyrics = found.plain.join('\n');
-    }
-  }
   return found;
 }
 
@@ -581,8 +596,6 @@ export async function loadLyrics(track: TrackFile, duration: number, allowOnline
           lines = lines.map((l) => ({ ...l, time: l.time * k }));
         }
         if (lines) {
-          track.syncedLyrics = lines.map((l) => ({ time: l.time, text: l.text }));
-          if (!track.lyrics) track.lyrics = lines.map((l) => l.text).join('\n');
           saveLrc(track, lines).catch(() => {}); // кэш приложения (не папка Music)
           return { lines, synced: true, source: 'lrclib', plain: lines.map((l) => l.text) };
         }
@@ -593,15 +606,19 @@ export async function loadLyrics(track: TrackFile, duration: number, allowOnline
     }
   }
 
+  // Не мутируем входной TrackFile — работаем с локальными переменными
+  let syncedLyrics = track.syncedLyrics;
+  let plainTagLyrics = track.lyrics;
+
   // Если у трека в памяти ещё нет тегов текста — читаем напрямую из аудиофайла
-  if (!track.syncedLyrics && !track.lyrics) {
+  if (!syncedLyrics && !plainTagLyrics) {
     try {
       const meta = await parseAudioTags(track.uri, track.id, track.extension);
       if (meta.syncedLyrics && meta.syncedLyrics.length >= 2) {
-        track.syncedLyrics = meta.syncedLyrics;
+        syncedLyrics = meta.syncedLyrics;
       }
       if (meta.lyrics) {
-        track.lyrics = meta.lyrics;
+        plainTagLyrics = meta.lyrics;
       }
     } catch (e) {
       console.warn('[lyrics] direct parseAudioTags error:', e);
@@ -609,16 +626,16 @@ export async function loadLyrics(track: TrackFile, duration: number, allowOnline
   }
 
   // текст из самого файла: синхронизированный (SYLT)
-  if (track.syncedLyrics && track.syncedLyrics.length >= 2) {
-    const lines = track.syncedLyrics.map((l) => ({ time: l.time, text: l.text, section: isSectionLine(l.text) }));
+  if (syncedLyrics && syncedLyrics.length >= 2) {
+    const lines = syncedLyrics.map((l) => ({ time: l.time, text: l.text, section: isSectionLine(l.text) }));
     return { lines, synced: true, source: 'sylt', plain: lines.map((l) => l.text) };
   }
 
   // текст из тегов файла: LRC-разметка или обычный текст (USLT, ©lyr, COMM, Vorbis)
-  if (track.lyrics) {
-    const lines = parseLrc(track.lyrics);
+  if (plainTagLyrics) {
+    const lines = parseLrc(plainTagLyrics);
     if (lines) return { lines, synced: true, source: 'lrc-tag', plain: lines.map((l) => l.text) };
-    const plain = plainLinesOf(track.lyrics);
+    const plain = plainLinesOf(plainTagLyrics);
     if (plain.length) {
       return { lines: buildEstimate(plain, duration), synced: false, source: 'lrc-tag', plain, forDuration: duration };
     }
@@ -628,7 +645,6 @@ export async function loadLyrics(track: TrackFile, duration: number, allowOnline
   if (onlinePlain) {
     const plain = plainLinesOf(onlinePlain);
     if (plain.length) {
-      track.lyrics = plain.join('\n');
       return { lines: buildEstimate(plain, duration), synced: false, source: 'estimate', plain, forDuration: duration };
     }
   }

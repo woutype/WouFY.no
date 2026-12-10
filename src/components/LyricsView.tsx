@@ -121,7 +121,7 @@ interface Props {
   visible: boolean;
 }
 
-export const LyricsView: React.FC<Props> = ({ engine, track, duration, isPlaying, bottomPad, onSaved, visible }) => {
+export const LyricsView: React.FC<Props> = React.memo(({ engine, track, duration, isPlaying, bottomPad, onSaved, visible }) => {
   const [data, setData] = useState<LyricsData | null>(null);
   const [syncing, setSyncing] = useState(false);
   const [searching, setSearching] = useState(false);
@@ -535,9 +535,9 @@ export const LyricsView: React.FC<Props> = ({ engine, track, duration, isPlaying
               {searching || (aligning && !data.synced) ? (
                 <ActivityIndicator size="small" color={colors.text} style={{ transform: [{ scale: 0.6 }] }} />
               ) : (
-                <View style={[styles.dot, { backgroundColor: data.synced ? '#30d158' : colors.text3 }]} />
+                <View style={[styles.dot, { backgroundColor: data.synced ? colors.success : colors.text3 }]} />
               )}
-              <Text style={styles.chipText}>{statusTitle}</Text>
+              <Text style={styles.chipText} numberOfLines={1}>{statusTitle}</Text>
             </View>
           </Glass>
 
@@ -660,7 +660,6 @@ export const LyricsView: React.FC<Props> = ({ engine, track, duration, isPlaying
             )}
             <PressableScale
               onPress={() => {
-                Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Medium);
                 setCardModalMode('video');
                 setShowClipModal(true);
               }}
@@ -678,7 +677,6 @@ export const LyricsView: React.FC<Props> = ({ engine, track, duration, isPlaying
             </PressableScale>
             <PressableScale
               onPress={() => {
-                Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Medium);
                 setCardModalMode('image');
                 setShowClipModal(true);
               }}
@@ -742,7 +740,7 @@ export const LyricsView: React.FC<Props> = ({ engine, track, duration, isPlaying
       />
     </View>
   );
-};
+});
 
 const styles = StyleSheet.create({
   hint: { color: colors.text3, fontSize: 12, lineHeight: 16, paddingHorizontal: 24, marginTop: 6, marginBottom: 2, textAlign: 'center' },
@@ -795,8 +793,6 @@ const styles = StyleSheet.create({
   },
   followText: { ...type.caption, color: colors.text, fontWeight: '700' },
   clipBtnGlass: {
-    borderWidth: 1,
-    borderColor: 'rgba(255,255,255,0.24)',
     shadowColor: '#000',
     shadowOffset: { width: 0, height: 6 },
     shadowOpacity: 0.4,

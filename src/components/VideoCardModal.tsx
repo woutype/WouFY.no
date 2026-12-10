@@ -596,6 +596,9 @@ export const VideoCardModal: React.FC<Props> = ({
           Animated.spring(panY, { toValue: 0, useNativeDriver: true, damping: 22, stiffness: 260 }).start();
         }
       },
+      onPanResponderTerminate: () => {
+        Animated.spring(panY, { toValue: 0, useNativeDriver: true, damping: 22, stiffness: 260 }).start();
+      },
     })
   ).current;
 
@@ -834,8 +837,15 @@ export const VideoCardModal: React.FC<Props> = ({
         </Animated.View>
 
         <Animated.View style={[styles.sheet, { height: sheetH, transform: [{ translateY: panY }] }]}>
-          <BlurView intensity={80} tint="dark" style={StyleSheet.absoluteFill} />
-          <View style={[StyleSheet.absoluteFill, { backgroundColor: 'rgba(16,16,20,0.84)' }]} />
+          {Platform.OS === 'ios' ? (
+            <BlurView intensity={80} tint="dark" style={StyleSheet.absoluteFill} />
+          ) : null}
+          <View
+            style={[
+              StyleSheet.absoluteFill,
+              { backgroundColor: Platform.OS === 'ios' ? 'rgba(16,16,20,0.84)' : 'rgba(16,16,20,0.96)' },
+            ]}
+          />
 
           {/* Шапка */}
           <View style={styles.headerArea} {...panResponder.panHandlers}>

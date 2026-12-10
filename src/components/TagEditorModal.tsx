@@ -1,19 +1,22 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import {
   ActivityIndicator,
   Alert,
   Animated,
   Image,
+  KeyboardAvoidingView,
   LayoutAnimation,
   Linking,
   Modal,
   PanResponder,
+  Platform,
   Pressable,
   ScrollView,
   StyleSheet,
   Text,
   TextInput,
   View,
+  useWindowDimensions,
 } from 'react-native';
 import { BlurView } from 'expo-blur';
 import { Ionicons } from '@expo/vector-icons';
@@ -36,9 +39,10 @@ interface Props {
   onClose: () => void;
 }
 
-const SHEET_H = 740;
-
-export const TagEditorModal: React.FC<Props> = ({ visible, track, onSave, onClose }) => {
+export const TagEditorModal: React.FC<Props> = React.memo(({ visible, track, onSave, onClose }) => {
+  const { height: winH } = useWindowDimensions();
+  const sheetHRef = useRef(winH);
+  sheetHRef.current = winH;
   const [title, setTitle] = useState('');
   const [artist, setArtist] = useState('');
   const [album, setAlbum] = useState('');
@@ -54,7 +58,7 @@ export const TagEditorModal: React.FC<Props> = ({ visible, track, onSave, onClos
   const [onlineCovers, setOnlineCovers] = useState<OnlineCoverResult[]>([]);
   const [searchError, setSearchError] = useState<string | null>(null);
 
-  const panY = useState(() => new Animated.Value(SHEET_H))[0];
+  const panY = useRef(new Animated.Value(winH)).current;
 
   useEffect(() => {
     if (track) {
@@ -73,7 +77,7 @@ export const TagEditorModal: React.FC<Props> = ({ visible, track, onSave, onClos
 
   useEffect(() => {
     if (visible) {
-      panY.setValue(SHEET_H);
+      panY.setValue(sheetHRef.current);
       Animated.spring(panY, {
         toValue: 0,
         damping: 24,
@@ -85,13 +89,15 @@ export const TagEditorModal: React.FC<Props> = ({ visible, track, onSave, onClos
 
   const handleClose = () => {
     Animated.timing(panY, {
-      toValue: SHEET_H,
+      toValue: sheetHRef.current,
       duration: 200,
       useNativeDriver: true,
     }).start(() => onClose());
   };
+  const handleCloseRef = useRef(handleClose);
+  handleCloseRef.current = handleClose;
 
-  const panResponder = useState(() =>
+  const panResponder = useRef(
     PanResponder.create({
       onMoveShouldSetPanResponder: (_, g) => g.dy > 12 && Math.abs(g.dy) > Math.abs(g.dx) * 1.5,
       onPanResponderMove: (_, g) => {
@@ -99,13 +105,16 @@ export const TagEditorModal: React.FC<Props> = ({ visible, track, onSave, onClos
       },
       onPanResponderRelease: (_, g) => {
         if (g.dy > 140 || g.vy > 0.6) {
-          handleClose();
+          handleCloseRef.current();
         } else {
           Animated.spring(panY, { toValue: 0, useNativeDriver: true, damping: 20 }).start();
         }
       },
+      onPanResponderTerminate: () => {
+        Animated.spring(panY, { toValue: 0, useNativeDriver: true, damping: 20 }).start();
+      },
     })
-  )[0];
+  ).current;
 
   // Выбор фото из медиатеки устройства
   const handlePickDeviceImage = async () => {
@@ -255,8 +264,13 @@ export const TagEditorModal: React.FC<Props> = ({ visible, track, onSave, onClos
       <View style={styles.backdrop}>
         <Pressable style={StyleSheet.absoluteFill} onPress={handleClose} />
         <Animated.View style={[styles.sheet, { transform: [{ translateY: panY }] }]}>
-          <BlurView intensity={55} tint="dark" style={StyleSheet.absoluteFill} />
-          <View style={styles.sheetContent}>
+          {Platform.OS === 'ios' ? (
+            <BlurView intensity={55} tint="dark" style={StyleSheet.absoluteFill} />
+          ) : null}
+          <KeyboardAvoidingView
+            style={styles.sheetContent}
+            behavior={Platform.OS === 'ios' ? 'padding' : undefined}
+          >
             {/* Grabber */}
             <View style={styles.headerArea} {...panResponder.panHandlers}>
               <View style={styles.grabber} />
@@ -281,7 +295,7 @@ export const TagEditorModal: React.FC<Props> = ({ visible, track, onSave, onClos
                 <View style={styles.coverActions}>
                   {/* Выбрать из галереи */}
                   <PressableScale onPress={handlePickDeviceImage} scaleTo={0.96} haptic="light">
-                    <Glass radius={19} style={styles.actionGlass}>
+                    <Glass radius={999} style={styles.actionGlass}>
                       <View style={styles.actionBtnInner}>
                         <Ionicons name="images-outline" size={17} color={colors.accent} />
                         <Text style={styles.actionBtnText}>Выбрать из галереи</Text>
@@ -296,7 +310,7 @@ export const TagEditorModal: React.FC<Props> = ({ visible, track, onSave, onClos
                     haptic="light"
                     disabled={searching || downloading}
                   >
-                    <Glass radius={19} style={styles.actionGlass}>
+                    <Glass radius={999} style={styles.actionGlass}>
                       <View style={styles.actionBtnInner}>
                         {searching ? (
                           <ActivityIndicator size="small" color={colors.accent} />
@@ -525,12 +539,12 @@ export const TagEditorModal: React.FC<Props> = ({ visible, track, onSave, onClos
 
               <View style={{ height: 60 }} />
             </ScrollView>
-          </View>
+          </KeyboardAvoidingView>
         </Animated.View>
       </View>
     </Modal>
   );
-};
+});
 
 const styles = StyleSheet.create({
   backdrop: {
@@ -638,7 +652,7 @@ const styles = StyleSheet.create({
   },
   errorText: {
     ...type.caption,
-    color: '#ff6b6b',
+    color: colors.danger,
     marginBottom: 10,
   },
   onlineResultsBox: {
@@ -695,7 +709,7 @@ const styles = StyleSheet.create({
   inputRow: {
     flexDirection: 'row',
     alignItems: 'center',
-    paddingHorizontal: 14,
+    paddingRight: 14,
   },
   input: {
     flex: 1,

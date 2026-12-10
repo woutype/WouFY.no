@@ -190,19 +190,35 @@ export async function cleanupTrash(): Promise<number> {
   return freedBytes;
 }
 
+const TEMP_FILE_PATTERNS = [
+  /^woufy_dl_.*\.part$/i,
+  /^woufy_silent_.*\.mp4$/i,
+  /^WouFY_Clip_.*\.mp4$/i,
+  /^WouFY_Card_.*\.png$/i,
+  /^woufy_.*\.caf$/i,
+  /^woufy-update-.*\.apk$/i,
+  /^cover_[0-9a-f-]+\.jpg$/i,
+];
+const TEMP_STALE_SEC = 3600; // 1 час — не трогаем активные загрузки и экспорт
+
 /**
- * Очистка кэша временных файлов (аудио-буферы, распознавание речи, временные изображения)
+ * Очистка устаревших временных файлов приложения (незавершённые загрузки, клипы, временные .caf).
+ * Никогда не удаляет системный кэш Expo/iOS, активные скачивания и кэш оригиналов обложек artwork/.
  */
-export async function cleanupTempCache(): Promise<number> {
+export async function cleanupTempCache(forceAllAppTemp = false): Promise<number> {
   if (!FileSystem.cacheDirectory) return 0;
   try {
     const items = await FileSystem.readDirectoryAsync(FileSystem.cacheDirectory);
-    const freed = await runBatched(items, async (item) => {
+    const nowSec = Date.now() / 1000;
+    const targets = items.filter((item) => TEMP_FILE_PATTERNS.some((re) => re.test(item)));
+    const freed = await runBatched(targets, async (item) => {
       try {
         const itemUri = `${FileSystem.cacheDirectory}${item}`;
         const info = await FileSystem.getInfoAsync(itemUri);
-        if (!info.exists) return 0;
-        const size = info.isDirectory ? (await getDirectorySize(`${itemUri}/`)).bytes : (info.size ?? 0);
+        if (!info.exists || info.isDirectory) return 0;
+        const mtime = (info as { modificationTime?: number }).modificationTime ?? 0;
+        if (!forceAllAppTemp && mtime > 0 && nowSec - mtime < TEMP_STALE_SEC) return 0;
+        const size = info.size ?? 0;
         await FileSystem.deleteAsync(itemUri, { idempotent: true });
         return size;
       } catch {
@@ -219,11 +235,11 @@ export async function cleanupTempCache(): Promise<number> {
  * Полная глубокая очистка всего дискового мусора:
  * - удаляет неиспользуемые обложки
  * - очищает корзину .Trash от удалённой музыки
- * - чистит временные файлы
+ * - чистит временные файлы приложения
  */
 export async function purgeStorage(activeCoverNames: Set<string>): Promise<number> {
   const b1 = await cleanupOrphanCovers(activeCoverNames);
   const b2 = await cleanupTrash();
-  const b3 = await cleanupTempCache();
+  const b3 = await cleanupTempCache(true);
   return b1 + b2 + b3;
 }

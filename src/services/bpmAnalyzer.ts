@@ -241,13 +241,6 @@ export function estimateBpmMulti(windows: OnsetWindow[]): BpmEstimate | null {
   return { bpm: Math.round(refined * 100) / 100, confidence: avg > 0 ? bestScore / avg : 0 };
 }
 
-export function estimateBpm(energies: number[], sampleRate: number): BpmEstimate | null {
-  const dt = HOP / sampleRate;
-  if (energies.length < Math.ceil(8 / dt)) return null;
-  const onset = onsetOf(energies);
-  return estimateBpmMulti([{ onset, dt, c: 0 }]);
-}
-
 /* ───────────── Сетка битов (BPM + фаза) ───────────── */
 
 export interface GridFit {
@@ -315,22 +308,34 @@ export function fitBeatGrid(onset: Float32Array, dt: number, lo: number, hi: num
   return best;
 }
 
-/**
- * Глобальная фазово-когерентная оценка конкретного BPM по ВСЕМ окнам трека одновременно.
- * Возвращает оптимальную фазу (в секундах, [0, period)) и общий score.
- */
-export function fitGlobalPhase(windows: OnsetWindow[], bpm: number): { phase: number; score: number } {
-  const period = 60 / bpm;
-  if (windows.length === 0 || !Number.isFinite(period) || period <= 0) {
-    return { phase: 0, score: -Infinity };
-  }
+export interface SmoothedWindow {
+  sm: Float32Array;
+  dt: number;
+  c: number;
+  weight: number;
+}
 
-  const smoothed = windows.map((w) => ({
+export function preSmoothWindows(windows: OnsetWindow[]): SmoothedWindow[] {
+  return windows.map((w) => ({
     sm: smoothOnset(w.onset),
     dt: w.dt,
     c: w.c,
     weight: w.weight ?? 1,
   }));
+}
+
+/**
+ * Глобальная фазово-когерентная оценка конкретного BPM по ВСЕМ окнам трека одновременно.
+ * Возвращает оптимальную фазу (в секундах, [0, period)) и общий score.
+ */
+export function fitGlobalPhase(windows: OnsetWindow[] | SmoothedWindow[], bpm: number): { phase: number; score: number } {
+  const period = 60 / bpm;
+  if (windows.length === 0 || !Number.isFinite(period) || period <= 0) {
+    return { phase: 0, score: -Infinity };
+  }
+
+  const smoothed: SmoothedWindow[] =
+    'sm' in windows[0] ? (windows as SmoothedWindow[]) : preSmoothWindows(windows as OnsetWindow[]);
 
   const evalGlobal = (phase: number): number => {
     let weightedSum = 0;

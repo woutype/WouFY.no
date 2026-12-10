@@ -119,7 +119,7 @@ function decodeUtf16(bytes: Uint8Array, start: number, end: number, forceBE = fa
   let out = '';
   for (; i + 1 < end; i += 2) {
     const code = le ? bytes[i] | (bytes[i + 1] << 8) : (bytes[i] << 8) | bytes[i + 1];
-    if (code === 0) continue;
+    if (code === 0) break;
     out += String.fromCharCode(code);
   }
   return out;
@@ -197,6 +197,18 @@ const V22_MAP: Record<string, string> = {
   PIC: 'APIC',
 };
 
+const MAX_ID3_TAG_SIZE = 24 * 1024 * 1024;
+
+function removeUnsync(bytes: Uint8Array, start: number, end: number): Uint8Array {
+  const out = new Uint8Array(end - start);
+  let w = 0;
+  for (let r = start; r < end; r++) {
+    out[w++] = bytes[r];
+    if (bytes[r] === 0xff && r + 1 < end && bytes[r + 1] === 0x00) r++;
+  }
+  return out.subarray(0, w);
+}
+
 async function parseID3(fileUri: string, cacheKey: string, coverDir?: string, baseOffset = 0): Promise<AudioMetadata> {
   const header = await readRange(fileUri, baseOffset, 10);
   if (header.length < 10) return {};
@@ -205,12 +217,16 @@ async function parseID3(fileUri: string, cacheKey: string, coverDir?: string, ba
   const version = header[3]; // 2, 3 или 4
   if (version < 2 || version > 4) return {};
   const flags = header[5];
+  const tagUnsync = Boolean(flags & 0x80);
   const tagSize = ((header[6] & 0x7f) << 21) | ((header[7] & 0x7f) << 14) | ((header[8] & 0x7f) << 7) | (header[9] & 0x7f);
-  if (tagSize <= 0) return {};
+  if (tagSize <= 0 || tagSize > MAX_ID3_TAG_SIZE) return {};
 
-  const data = await readRange(fileUri, baseOffset, tagSize + 10);
-  const limit = Math.min(data.length, tagSize + 10);
-  let offset = 10;
+  const rawData = await readRange(fileUri, baseOffset, tagSize + 10);
+  const rawLimit = Math.min(rawData.length, tagSize + 10);
+  // Для ID3v2.2 / v2.3 глобальный unsync применяется ко всему телу тега
+  const data = tagUnsync && version < 4 ? removeUnsync(rawData, 10, rawLimit) : rawData;
+  const limit = tagUnsync && version < 4 ? data.length : rawLimit;
+  let offset = tagUnsync && version < 4 ? 0 : 10;
 
   // Расширенный заголовок (v2.3/2.4)
   if (version >= 3 && (flags & 0x40) && offset + 4 <= limit) {
@@ -229,6 +245,7 @@ async function parseID3(fileUri: string, cacheKey: string, coverDir?: string, ba
     if (data[offset] === 0) break;
     let frameId: string;
     let frameSize: number;
+    let frameFlags2 = 0;
     if (version === 2) {
       const raw = String.fromCharCode(data[offset], data[offset + 1], data[offset + 2]);
       frameId = V22_MAP[raw] ?? raw;
@@ -239,55 +256,73 @@ async function parseID3(fileUri: string, cacheKey: string, coverDir?: string, ba
         version === 4
           ? ((data[offset + 4] & 0x7f) << 21) | ((data[offset + 5] & 0x7f) << 14) | ((data[offset + 6] & 0x7f) << 7) | (data[offset + 7] & 0x7f)
           : ((data[offset + 4] << 24) | (data[offset + 5] << 16) | (data[offset + 6] << 8) | data[offset + 7]) >>> 0;
+      frameFlags2 = data[offset + 9];
     }
 
     offset += hdr;
     if (frameSize <= 0 || offset + frameSize > limit) break;
-    const pStart = offset;
-    const pEnd = offset + frameSize;
-    offset = pEnd;
+    const rawStart = offset;
+    const rawEnd = offset + frameSize;
+    offset = rawEnd;
 
-    const enc = data[pStart];
+    // Пропускаем сжатые/зашифрованные фреймы (v2.3: 0x80/0x40, v2.4: 0x08/0x04)
+    if (version === 3 && (frameFlags2 & 0xc0)) continue;
+    if (version === 4 && (frameFlags2 & 0x0c)) continue;
 
-    if (frameId === 'TIT2') meta.title = decodeText(data, pStart + 1, pEnd, enc).trim();
-    else if (frameId === 'TPE1') meta.artist = decodeText(data, pStart + 1, pEnd, enc).trim();
-    else if (frameId === 'TALB') meta.album = decodeText(data, pStart + 1, pEnd, enc).trim();
-    else if (frameId === 'TBPM') meta.bpm = parseBpm(decodeText(data, pStart + 1, pEnd, enc));
-    else if (frameId === 'TRCK') meta.trackNumber = parseIntPart(decodeText(data, pStart + 1, pEnd, enc).trim());
-    else if (frameId === 'TPOS') meta.discNumber = parseIntPart(decodeText(data, pStart + 1, pEnd, enc).trim());
-    else if (frameId === 'USLT') {
-      const [, afterDesc] = findTerminator(data, pStart + 4, pEnd, enc);
-      const txt = decodeText(data, afterDesc, pEnd, enc).trim();
-      // несколько USLT-кадров (разные языки): берём самый длинный
+    let frameBytes = data;
+    let pStart = rawStart;
+    let pEnd = rawEnd;
+    if (version === 4 && (frameFlags2 & 0x01)) {
+      // Data Length Indicator (4 байта) перед полезной нагрузкой
+      pStart += 4;
+      if (pStart >= pEnd) continue;
+    }
+    if (version === 4 && (tagUnsync || (frameFlags2 & 0x02))) {
+      frameBytes = removeUnsync(data, pStart, pEnd);
+      pStart = 0;
+      pEnd = frameBytes.length;
+    }
+    if (pStart >= pEnd) continue;
+
+    const enc = frameBytes[pStart];
+
+    if (frameId === 'TIT2') meta.title = decodeText(frameBytes, pStart + 1, pEnd, enc).trim();
+    else if (frameId === 'TPE1') meta.artist = decodeText(frameBytes, pStart + 1, pEnd, enc).trim();
+    else if (frameId === 'TALB') meta.album = decodeText(frameBytes, pStart + 1, pEnd, enc).trim();
+    else if (frameId === 'TBPM') meta.bpm = parseBpm(decodeText(frameBytes, pStart + 1, pEnd, enc));
+    else if (frameId === 'TRCK') meta.trackNumber = parseIntPart(decodeText(frameBytes, pStart + 1, pEnd, enc).trim());
+    else if (frameId === 'TPOS') meta.discNumber = parseIntPart(decodeText(frameBytes, pStart + 1, pEnd, enc).trim());
+    else if (frameId === 'USLT' && pStart + 4 <= pEnd) {
+      const [, afterDesc] = findTerminator(frameBytes, pStart + 4, pEnd, enc);
+      const txt = decodeText(frameBytes, afterDesc, pEnd, enc).trim();
       if (!meta.lyrics || txt.length > meta.lyrics.length) meta.lyrics = txt;
-    } else if (frameId === 'COMM' || frameId === 'COM') {
-      const [, afterDesc] = findTerminator(data, pStart + 4, pEnd, enc);
-      const desc = decodeText(data, pStart + 4, afterDesc, enc).toLowerCase();
-      const txt = decodeText(data, afterDesc, pEnd, enc).trim();
+    } else if ((frameId === 'COMM' || frameId === 'COM') && pStart + 4 <= pEnd) {
+      const [, afterDesc] = findTerminator(frameBytes, pStart + 4, pEnd, enc);
+      const desc = decodeText(frameBytes, pStart + 4, afterDesc, enc).toLowerCase();
+      const txt = decodeText(frameBytes, afterDesc, pEnd, enc).trim();
       if ((desc.includes('lyric') || txt.split('\n').length > 3) && (!meta.lyrics || txt.length > meta.lyrics.length)) {
         meta.lyrics = txt;
       }
     } else if (frameId === 'TXXX') {
-      const [descEnd, afterDesc] = findTerminator(data, pStart + 1, pEnd, enc);
-      const desc = decodeText(data, pStart + 1, descEnd, enc).toUpperCase();
+      const [descEnd, afterDesc] = findTerminator(frameBytes, pStart + 1, pEnd, enc);
+      const desc = decodeText(frameBytes, pStart + 1, descEnd, enc).toUpperCase();
       if (desc.includes('LYRIC')) {
-        const txt = decodeText(data, afterDesc, pEnd, enc).trim();
+        const txt = decodeText(frameBytes, afterDesc, pEnd, enc).trim();
         if (txt && (!meta.lyrics || txt.length > meta.lyrics.length)) meta.lyrics = txt;
       }
-    } else if (frameId === 'SYLT') {
-      // enc(1) lang(3) timestampFormat(1) contentType(1) descriptor\0 { text\0 time(4) }*
-      const tsFormat = data[pStart + 4];
-      const contentType = data[pStart + 5];
+    } else if (frameId === 'SYLT' && pStart + 6 <= pEnd) {
+      const tsFormat = frameBytes[pStart + 4];
+      const contentType = frameBytes[pStart + 5];
       if (contentType === 1 || contentType === 0) {
-        const [, start] = findTerminator(data, pStart + 6, pEnd, enc);
+        const [, start] = findTerminator(frameBytes, pStart + 6, pEnd, enc);
         let p = start;
         const lines: SyncedLyricLine[] = [];
         while (p < pEnd) {
-          const [textEnd, next] = findTerminator(data, p, pEnd, enc);
+          const [textEnd, next] = findTerminator(frameBytes, p, pEnd, enc);
           if (next + 4 > pEnd) break;
-          const t = ((data[next] << 24) | (data[next + 1] << 16) | (data[next + 2] << 8) | data[next + 3]) >>> 0;
-          const text = decodeText(data, p, textEnd, enc).replace(/^\n/, '').trim();
-          const seconds = tsFormat === 2 ? t / 1000 : (t * 1152) / 44100; // 1 = кадры MPEG
+          const t = ((frameBytes[next] << 24) | (frameBytes[next + 1] << 16) | (frameBytes[next + 2] << 8) | frameBytes[next + 3]) >>> 0;
+          const text = decodeText(frameBytes, p, textEnd, enc).replace(/^\n/, '').trim();
+          const seconds = tsFormat === 2 ? t / 1000 : (t * 1152) / 44100;
           if (text.length > 0) lines.push({ time: seconds, text });
           p = next + 4;
         }
@@ -295,22 +330,26 @@ async function parseID3(fileUri: string, cacheKey: string, coverDir?: string, ba
       }
     } else if (frameId === 'APIC' && !meta.artworkUri) {
       try {
-        let imgStart: number;
-        let ext: 'jpg' | 'png';
+        let imgStart = pEnd;
+        let skip = false;
         if (version === 2) {
-          // enc(1) format(3) type(1) description\0 data
-          ext = /png/i.test(String.fromCharCode(data[pStart + 1], data[pStart + 2], data[pStart + 3])) ? 'png' : 'jpg';
-          [, imgStart] = findTerminator(data, pStart + 5, pEnd, enc);
+          if (pStart + 5 < pEnd) {
+            [, imgStart] = findTerminator(frameBytes, pStart + 5, pEnd, enc);
+          }
         } else {
           let mimeEnd = pStart + 1;
-          while (mimeEnd < pEnd && data[mimeEnd] !== 0) mimeEnd++;
+          while (mimeEnd < pEnd && frameBytes[mimeEnd] !== 0) mimeEnd++;
           let mime = '';
-          for (let i = pStart + 1; i < mimeEnd; i++) mime += String.fromCharCode(data[i]);
-          ext = /png/i.test(mime) ? 'png' : 'jpg';
-          // после mime: 0x00, тип картинки (1 байт), описание (в кодировке enc), данные
-          [, imgStart] = findTerminator(data, mimeEnd + 2, pEnd, enc);
+          for (let i = pStart + 1; i < mimeEnd; i++) mime += String.fromCharCode(frameBytes[i]);
+          if (mime.trim() === '-->') skip = true;
+          else if (mimeEnd + 2 < pEnd) {
+            [, imgStart] = findTerminator(frameBytes, mimeEnd + 2, pEnd, enc);
+          }
         }
-        if (imgStart < pEnd) meta.artworkUri = await saveCover(data.subarray(imgStart, pEnd), ext, cacheKey, coverDir);
+        if (!skip && imgStart < pEnd) {
+          const slice = frameBytes.subarray(imgStart, pEnd);
+          meta.artworkUri = await saveCover(slice, sniffImageExt(slice), cacheKey, coverDir);
+        }
       } catch (e) {
         console.warn('[id3Parser] artwork failed:', e);
       }

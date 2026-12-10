@@ -1,14 +1,52 @@
 import CoreHaptics
 import Foundation
+import UIKit
 
 /// Core Haptics: настоящие вибрации Taptic Engine (удары, «толчки» и непрерывный гул баса), а не только лёгкие щелчки.
-final class HapticsEngine {
+final class HapticsEngine: @unchecked Sendable {
   private let lock = NSLock()
   private var engine: CHHapticEngine?
   private var channels: [Int: CHHapticAdvancedPatternPlayer] = [:]
   private var started = false
   private var desiredRunning = false
+  private var isAppActive = true
   private var lastRestartAttempt: TimeInterval = 0
+  private var bgObserver: NSObjectProtocol?
+  private var fgObserver: NSObjectProtocol?
+
+  init() {
+    bgObserver = NotificationCenter.default.addObserver(
+      forName: UIApplication.didEnterBackgroundNotification,
+      object: nil,
+      queue: .main
+    ) { [weak self] _ in
+      guard let self = self else { return }
+      self.lock.lock()
+      self.isAppActive = false
+      for (_, r) in self.channels { try? r.stop(atTime: CHHapticTimeImmediate) }
+      self.channels.removeAll()
+      self.started = false
+      let eng = self.engine
+      self.lock.unlock()
+      eng?.stop(completionHandler: nil)
+    }
+    fgObserver = NotificationCenter.default.addObserver(
+      forName: UIApplication.willEnterForegroundNotification,
+      object: nil,
+      queue: .main
+    ) { [weak self] _ in
+      guard let self = self else { return }
+      self.lock.lock()
+      self.isAppActive = true
+      self.lastRestartAttempt = 0
+      self.lock.unlock()
+    }
+  }
+
+  deinit {
+    if let o = bgObserver { NotificationCenter.default.removeObserver(o) }
+    if let o = fgObserver { NotificationCenter.default.removeObserver(o) }
+  }
 
   static var supported: Bool {
     return CHHapticEngine.capabilitiesForHardware().supportsHaptics
@@ -30,15 +68,22 @@ final class HapticsEngine {
         guard let self = self else { return }
         self.lock.lock()
         self.channels.removeAll()
-        if self.desiredRunning {
+        self.started = false
+        let shouldRestart = self.desiredRunning && self.isAppActive
+        let eng = self.engine
+        self.lock.unlock()
+        if shouldRestart, let eng = eng {
           do {
-            try self.engine?.start()
-            self.started = true
+            try eng.start()
+            self.lock.lock()
+            if self.engine === eng && self.desiredRunning && self.isAppActive {
+              self.started = true
+            }
+            self.lock.unlock()
           } catch {
-            self.started = false
+            // восстановится при следующем вызове
           }
         }
-        self.lock.unlock()
       }
       try e.start()
       engine = e
@@ -52,7 +97,7 @@ final class HapticsEngine {
 
   /// Возвращает работающий CHHapticEngine, автоматически восстанавливая его после фона/прерывания.
   private func ensureEngineLocked() -> CHHapticEngine? {
-    guard desiredRunning, HapticsEngine.supported else { return nil }
+    guard desiredRunning, isAppActive, HapticsEngine.supported else { return nil }
     if started, let e = engine { return e }
     let now = ProcessInfo.processInfo.systemUptime
     if now - lastRestartAttempt < 0.5 { return nil }
@@ -64,6 +109,8 @@ final class HapticsEngine {
         return e
       } catch {
         engine = nil
+        // Не пытаемся сразу же создавать второй движок на том же тике — подождём 0.5с
+        return nil
       }
     }
     return createAndStartEngineLocked()
@@ -73,6 +120,10 @@ final class HapticsEngine {
     guard HapticsEngine.supported else { return }
     lock.lock()
     desiredRunning = true
+    guard isAppActive else {
+      lock.unlock()
+      return
+    }
     if started && engine != nil {
       lock.unlock()
       return
@@ -150,8 +201,10 @@ final class HapticsEngine {
       let p = try e.makePlayer(with: pattern)
       try p.start(atTime: CHHapticTimeImmediate)
     } catch {
-      // тактильный движок мог остановиться (фон/звонок) — перезапустим при следующем вызове
-      try? e.start()
+      // Движок мог остановиться (фон/звонок) — помечаем started = false, чтобы ensureEngineLocked корректно восстановил его
+      lock.lock()
+      if engine === e { started = false }
+      lock.unlock()
     }
   }
 
@@ -204,15 +257,6 @@ final class HapticsEngine {
       try? r.stop(atTime: CHHapticTimeImmediate)
     }
     channels[channel] = nil
-    lock.unlock()
-  }
-
-  func stopRumble() {
-    lock.lock()
-    for (_, r) in channels {
-      try? r.stop(atTime: CHHapticTimeImmediate)
-    }
-    channels.removeAll()
     lock.unlock()
   }
 }

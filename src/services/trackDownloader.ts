@@ -416,27 +416,29 @@ export async function fetchRemoteTrackMetadata(
     const data = await res.json();
     if (!data || typeof data !== 'object') return null;
 
+    const parseOptNum = (v: unknown, min: number, max: number): number | undefined => {
+      if (v === null || v === undefined || v === '') return undefined;
+      const n = Number(v);
+      return Number.isFinite(n) && n >= min && n <= max ? n : undefined;
+    };
+
     const { coverUrl } = pickBestThumb(data);
     return {
       title: typeof data.title === 'string' ? data.title.trim() : undefined,
       subtitle: typeof (data.subtitle ?? data.subTitle) === 'string' ? (data.subtitle ?? data.subTitle).trim() : undefined,
       artist: typeof (data.artist ?? data.performer) === 'string' ? (data.artist ?? data.performer).trim() : undefined,
       album: typeof data.album === 'string' ? data.album.trim() : typeof data.album?.title === 'string' ? data.album.title.trim() : undefined,
-      year: Number.isFinite(Number(data.year)) ? Number(data.year) : undefined,
+      year: parseOptNum(data.year, 1900, 2100),
       genre: typeof data.genre === 'string' ? data.genre.trim() : undefined,
-      bpm: Number.isFinite(Number(data.bpm)) ? Number(data.bpm) : undefined,
-      trackNumber: Number.isFinite(Number(data.trackNumber ?? data.track_number))
-        ? Number(data.trackNumber ?? data.track_number)
-        : undefined,
-      discNumber: Number.isFinite(Number(data.discNumber ?? data.disc_number))
-        ? Number(data.discNumber ?? data.disc_number)
-        : undefined,
+      bpm: parseOptNum(data.bpm, 40, 240),
+      trackNumber: parseOptNum(data.trackNumber ?? data.track_number, 1, 999),
+      discNumber: parseOptNum(data.discNumber ?? data.disc_number, 1, 99),
       coverUrl,
       lyrics: typeof data.lyrics === 'string' ? data.lyrics : undefined,
       syncedLyrics: typeof (data.syncedLyrics ?? data.synced_lyrics ?? data.lrc) === 'string'
         ? (data.syncedLyrics ?? data.synced_lyrics ?? data.lrc)
         : undefined,
-      duration: Number.isFinite(Number(data.duration)) ? Number(data.duration) : undefined,
+      duration: parseOptNum(data.duration, 1, 86400),
       extension: data.extension || data.format ? normalizeExtension(data.extension ?? data.format) : undefined,
       downloadUrl: typeof (data.downloadUrl ?? data.download_url) === 'string' ? (data.downloadUrl ?? data.download_url) : undefined,
     };
@@ -658,41 +660,46 @@ export async function downloadRemoteTrack(
         : undefined;
   const ext: AudioExtension = headerExt ?? extraMeta?.extension ?? track.extension ?? 'mp3';
 
-  // Вшиваем обложку и ID3v2.3 теги прямо в MP3-файл, чтобы обложка отображалась в приложении «Файлы»
-  if (ext === 'mp3') {
-    await embedId3TagsAndCover(
-      tempPath,
-      { title: fullTitle, artist, album, year, genre, trackNumber, bpm },
-      cachedCoverUri
-    );
-  }
-
   const targetDir = options?.targetDirectory;
   let destUri = '';
   let filename = '';
   let finalSize = fileSize;
   const docRoot = FileSystem.documentDirectory ?? '';
 
-  await ensureAppFolders();
+  try {
+    // Вшиваем обложку и ID3v2.3 теги прямо в MP3-файл, чтобы обложка отображалась в приложении «Файлы»
+    if (ext === 'mp3') {
+      await embedId3TagsAndCover(
+        tempPath,
+        { title: fullTitle, artist, album, year, genre, trackNumber, bpm },
+        cachedCoverUri
+      );
+    }
 
-  if (targetDir && targetDir.uri && !targetDir.uri.startsWith('file://')) {
-    // Внешняя папка (например, Android SAF content://)
-    const safeArtist = sanitizeFilenamePart(artist) || 'Unknown Artist';
-    const safeTitle = sanitizeFilenamePart(fullTitle) || 'Track';
-    filename = `${safeArtist} - ${safeTitle}.${ext}`;
-    const bytes = await new File(tempPath).bytes();
-    finalSize = bytes.length;
-    const mime = ext === 'm4a' ? 'audio/mp4' : 'audio/mpeg';
-    const created = targetDir.createFile(filename, mime);
-    created.write(bytes);
-    destUri = created.uri;
+    await ensureAppFolders();
+
+    if (targetDir && targetDir.uri && !targetDir.uri.startsWith('file://')) {
+      // Внешняя папка (например, Android SAF content://)
+      const safeArtist = sanitizeFilenamePart(artist) || 'Unknown Artist';
+      const safeTitle = sanitizeFilenamePart(fullTitle) || 'Track';
+      filename = `${safeArtist} - ${safeTitle}.${ext}`;
+      const bytes = await new File(tempPath).bytes();
+      finalSize = bytes.length;
+      const mime = ext === 'm4a' ? 'audio/mp4' : 'audio/mpeg';
+      const created = targetDir.createFile(filename, mime);
+      created.write(bytes);
+      destUri = created.uri;
+      await FileSystem.deleteAsync(tempPath, { idempotent: true }).catch(() => {});
+    } else {
+      const customDir = targetDir?.uri?.startsWith('file://') ? targetDir.uri : undefined;
+      const allocated = await allocateUniqueFilePath(artist, fullTitle, ext, customDir);
+      destUri = allocated.uri;
+      filename = allocated.filename;
+      await FileSystem.moveAsync({ from: tempPath, to: destUri });
+    }
+  } catch (e) {
     await FileSystem.deleteAsync(tempPath, { idempotent: true }).catch(() => {});
-  } else {
-    const customDir = targetDir?.uri?.startsWith('file://') ? targetDir.uri : undefined;
-    const allocated = await allocateUniqueFilePath(artist, fullTitle, ext, customDir);
-    destUri = allocated.uri;
-    filename = allocated.filename;
-    await FileSystem.moveAsync({ from: tempPath, to: destUri });
+    throw e;
   }
 
   const destInfo = await FileSystem.getInfoAsync(destUri).catch(() => null);
@@ -701,7 +708,7 @@ export async function downloadRemoteTrack(
   }
   const actualMtime =
     destInfo && destInfo.exists && 'modificationTime' in destInfo && typeof destInfo.modificationTime === 'number'
-      ? Math.round(destInfo.modificationTime)
+      ? Math.round(destInfo.modificationTime * 1000)
       : Date.now();
 
   const isInsideDocDir = Boolean(docRoot && destUri.startsWith(docRoot));

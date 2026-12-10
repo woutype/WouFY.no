@@ -222,33 +222,32 @@ final class VideoCardGenerator {
 
   static func generate(
     params: [String: Any],
-    onProgress: @escaping (Double) -> Void,
-    completion: @escaping (Result<String, Error>) -> Void
+    onProgress: @escaping @Sendable (Double) -> Void,
+    completion: @escaping @Sendable (Result<String, Error>) -> Void
   ) {
+    let audioUri = params["audioUri"] as? String ?? ""
+    let artworkUri = params["artworkUri"] as? String
+    let title = params["title"] as? String ?? "Без названия"
+    let artist = params["artist"] as? String ?? "Неизвестный исполнитель"
+    let startSec = params["startSec"] as? Double ?? 0.0
+    let endSec = params["endSec"] as? Double ?? 15.0
+    let styleMode = params["style"] as? String ?? "underCover" // "inCover" | "underCover" | "textOnly"
+    let coverShape = params["coverShape"] as? String ?? "square" // "vinyl" | "square"
+    let aspect = params["aspect"] as? String ?? "9:16"
+    let rawLines = params["lines"] as? [[String: Any]] ?? []
+    let lines: [LyricItem] = rawLines.compactMap { dict in
+      guard let text = dict["text"] as? String else { return nil }
+      let t = (dict["time"] as? Double) ?? 0.0
+      return LyricItem(time: t, text: text)
+    }
+
     DispatchQueue.global(qos: .userInitiated).async {
       do {
-        let audioUri = params["audioUri"] as? String ?? ""
-        let artworkUri = params["artworkUri"] as? String
-        let title = params["title"] as? String ?? "Без названия"
-        let artist = params["artist"] as? String ?? "Неизвестный исполнитель"
-        let startSec = params["startSec"] as? Double ?? 0.0
-        let endSec = params["endSec"] as? Double ?? 15.0
-        let styleMode = params["style"] as? String ?? "underCover" // "inCover" | "underCover" | "textOnly"
-        let coverShape = params["coverShape"] as? String ?? "square" // "vinyl" | "square"
-        let aspect = params["aspect"] as? String ?? "9:16"
-        let rawLines = params["lines"] as? [[String: Any]] ?? []
-
         let duration = max(3.0, min(60.0, endSec - startSec))
         let (width, height) = dimensions(for: aspect)
         // 60 к/с: плавный скролл текста и вращение винила (при 30 к/с лента выглядела «рваной»)
         let fps = 60
         let totalFrames = max(1, Int(duration * Double(fps)))
-
-        let lines: [LyricItem] = rawLines.compactMap { dict in
-          guard let text = dict["text"] as? String else { return nil }
-          let t = (dict["time"] as? Double) ?? 0.0
-          return LyricItem(time: t, text: text)
-        }
 
         // 1. Подготовка обложки и размытого фона
         let coverImage = loadArtwork(uri: artworkUri, audioUri: audioUri) ?? makeFallbackArtwork()
@@ -258,6 +257,7 @@ final class VideoCardGenerator {
         let tempDir = FileManager.default.temporaryDirectory
         let silentVideoURL = tempDir.appendingPathComponent("woufy_silent_\(UUID().uuidString).mp4")
         try? FileManager.default.removeItem(at: silentVideoURL)
+        defer { try? FileManager.default.removeItem(at: silentVideoURL) }
 
         let writer = try AVAssetWriter(outputURL: silentVideoURL, fileType: .mp4)
         let videoSettings: [String: Any] = [
@@ -436,8 +436,6 @@ final class VideoCardGenerator {
           }
         }
 
-        try? FileManager.default.removeItem(at: silentVideoURL)
-
         guard let exporter = AVAssetExportSession(asset: composition, presetName: AVAssetExportPresetHighestQuality) else {
           throw VideoCardError.exportFailed("Не удалось создать сессию экспорта")
         }
@@ -468,18 +466,18 @@ final class VideoCardGenerator {
 
   static func generateImage(
     params: [String: Any],
-    completion: @escaping (Result<String, Error>) -> Void
+    completion: @escaping @Sendable (Result<String, Error>) -> Void
   ) {
-    DispatchQueue.global(qos: .userInitiated).async {
-      let audioUri = params["audioUri"] as? String ?? ""
-      let artworkUri = params["artworkUri"] as? String
-      let title = params["title"] as? String ?? "Без названия"
-      let artist = params["artist"] as? String ?? "Неизвестный исполнитель"
-      let styleMode = params["style"] as? String ?? "glassQuote" // "glassQuote" | "underCover" | "inCover" | "textOnly"
-      let coverShape = params["coverShape"] as? String ?? "square" // "vinyl" | "square"
-      let aspect = params["aspect"] as? String ?? "9:16"
-      let rawLines = params["lines"] as? [String] ?? []
+    let audioUri = params["audioUri"] as? String ?? ""
+    let artworkUri = params["artworkUri"] as? String
+    let title = params["title"] as? String ?? "Без названия"
+    let artist = params["artist"] as? String ?? "Неизвестный исполнитель"
+    let styleMode = params["style"] as? String ?? "glassQuote" // "glassQuote" | "underCover" | "inCover" | "textOnly"
+    let coverShape = params["coverShape"] as? String ?? "square" // "vinyl" | "square"
+    let aspect = params["aspect"] as? String ?? "9:16"
+    let rawLines = params["lines"] as? [String] ?? []
 
+    DispatchQueue.global(qos: .userInitiated).async {
       let (baseW, baseH) = dimensions(for: aspect)
       // Рендерим карточку в повышенном HD-разрешении (×1.5 -> напр. 1080×1920 для 9:16)
       let width = Int(Double(baseW) * 1.5)
@@ -489,29 +487,25 @@ final class VideoCardGenerator {
       let coverImage = loadArtwork(uri: artworkUri, audioUri: audioUri) ?? makeFallbackArtwork()
       let bgImage = makeBlurredBackground(from: coverImage, size: size)
 
-      UIGraphicsBeginImageContextWithOptions(size, true, 1.0)
-      guard let ctx = UIGraphicsGetCurrentContext() else {
-        UIGraphicsEndImageContext()
-        completion(.failure(VideoCardError.failedToCreatePixelBuffer))
-        return
+      let rendererFmt = UIGraphicsImageRendererFormat()
+      rendererFmt.scale = 1.0
+      rendererFmt.opaque = true
+      let renderer = UIGraphicsImageRenderer(size: size, format: rendererFmt)
+      let rendered = renderer.image { uiCtx in
+        drawStaticCard(
+          in: uiCtx.cgContext,
+          size: size,
+          bgImage: bgImage,
+          coverImage: coverImage,
+          title: title,
+          artist: artist,
+          lines: rawLines,
+          styleMode: styleMode,
+          coverShape: coverShape
+        )
       }
 
-      drawStaticCard(
-        in: ctx,
-        size: size,
-        bgImage: bgImage,
-        coverImage: coverImage,
-        title: title,
-        artist: artist,
-        lines: rawLines,
-        styleMode: styleMode,
-        coverShape: coverShape
-      )
-
-      let rendered = UIGraphicsGetImageFromCurrentImageContext()
-      UIGraphicsEndImageContext()
-
-      guard let finalImage = rendered, let pngData = finalImage.pngData() else {
+      guard let pngData = rendered.pngData() else {
         completion(.failure(VideoCardError.exportFailed("Не удалось сохранить PNG изображение")))
         return
       }

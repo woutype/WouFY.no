@@ -3,14 +3,17 @@ import {
   ActivityIndicator,
   Animated,
   FlatList,
+  KeyboardAvoidingView,
   LayoutAnimation,
   Modal,
   PanResponder,
+  Platform,
   Pressable,
   StyleSheet,
   Text,
   TextInput,
   View,
+  useWindowDimensions,
 } from 'react-native';
 import { BlurView } from 'expo-blur';
 import { Ionicons } from '@expo/vector-icons';
@@ -113,16 +116,19 @@ function HighlightedSnippet({ text, query }: { text: string; query: string }) {
   );
 }
 
-export const LyricsSearchModal: React.FC<Props> = ({ visible, tracks, onSelectTrack, onClose }) => {
+export const LyricsSearchModal: React.FC<Props> = React.memo(({ visible, tracks, onSelectTrack, onClose }) => {
+  const { height: winH } = useWindowDimensions();
+  const sheetHRef = useRef(winH);
+  sheetHRef.current = winH;
   const [query, setQuery] = useState('');
   const [searching, setSearching] = useState(false);
   const searchTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const [debouncedQuery, setDebouncedQuery] = useState('');
-  const panY = useRef(new Animated.Value(600)).current;
+  const panY = useRef(new Animated.Value(winH)).current;
 
   useEffect(() => {
     if (visible) {
-      panY.setValue(600);
+      panY.setValue(sheetHRef.current);
       Animated.spring(panY, {
         toValue: 0,
         damping: 24,
@@ -144,7 +150,7 @@ export const LyricsSearchModal: React.FC<Props> = ({ visible, tracks, onSelectTr
       searchTimer.current = null;
     }
     Animated.timing(panY, {
-      toValue: 600,
+      toValue: sheetHRef.current,
       duration: 180,
       useNativeDriver: true,
     }).start(() => {
@@ -153,6 +159,8 @@ export const LyricsSearchModal: React.FC<Props> = ({ visible, tracks, onSelectTr
       setDebouncedQuery('');
     });
   };
+  const handleCloseRef = useRef(handleClose);
+  handleCloseRef.current = handleClose;
 
   const handleQueryChange = (text: string) => {
     setQuery(text);
@@ -178,10 +186,13 @@ export const LyricsSearchModal: React.FC<Props> = ({ visible, tracks, onSelectTr
       },
       onPanResponderRelease: (_, g) => {
         if (g.dy > 120 || g.vy > 0.6) {
-          handleClose();
+          handleCloseRef.current();
         } else {
           Animated.spring(panY, { toValue: 0, useNativeDriver: true, damping: 20 }).start();
         }
+      },
+      onPanResponderTerminate: () => {
+        Animated.spring(panY, { toValue: 0, useNativeDriver: true, damping: 20 }).start();
       },
     })
   ).current;
@@ -190,10 +201,12 @@ export const LyricsSearchModal: React.FC<Props> = ({ visible, tracks, onSelectTr
 
   return (
     <Modal visible={visible} transparent animationType="fade" onRequestClose={handleClose}>
-      <View style={styles.backdrop}>
+      <KeyboardAvoidingView style={styles.backdrop} behavior={Platform.OS === 'ios' ? 'padding' : undefined}>
         <Pressable style={StyleSheet.absoluteFill} onPress={handleClose} />
         <Animated.View style={[styles.sheet, { transform: [{ translateY: panY }] }]}>
-          <BlurView intensity={65} tint="dark" style={StyleSheet.absoluteFill} />
+          {Platform.OS === 'ios' ? (
+            <BlurView intensity={65} tint="dark" style={StyleSheet.absoluteFill} />
+          ) : null}
 
           {/* Шапка модалки */}
           <View style={styles.header} {...panResponder.panHandlers}>
@@ -261,12 +274,11 @@ export const LyricsSearchModal: React.FC<Props> = ({ visible, tracks, onSelectTr
             renderItem={({ item }) => (
               <PressableScale
                 onPress={() => {
-                  Haptics.selectionAsync();
                   onSelectTrack(item.track, item.seekTime);
                   handleClose();
                 }}
                 scaleTo={0.97}
-                haptic="light"
+                haptic="selection"
                 style={styles.matchItem}
               >
                 <Glass radius={26} style={styles.matchGlass}>
@@ -292,10 +304,10 @@ export const LyricsSearchModal: React.FC<Props> = ({ visible, tracks, onSelectTr
             )}
           />
         </Animated.View>
-      </View>
+      </KeyboardAvoidingView>
     </Modal>
   );
-};
+});
 
 const styles = StyleSheet.create({
   backdrop: {

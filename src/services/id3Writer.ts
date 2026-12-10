@@ -121,7 +121,7 @@ function findExistingId3End(audioBytes: Uint8Array): number {
       ((audioBytes[7] & 0x7f) << 14) |
       ((audioBytes[8] & 0x7f) << 7) |
       (audioBytes[9] & 0x7f);
-    const hasFooter = (audioBytes[5] & 0x10) !== 0;
+    const hasFooter = audioBytes[3] === 4 && (audioBytes[5] & 0x10) !== 0;
     const end = 10 + tagSize + (hasFooter ? 10 : 0);
     if (end <= audioBytes.length) return end;
   }
@@ -192,11 +192,19 @@ export async function embedId3TagsAndCover(
     const rawAudio = audioStart > 0 ? audioBytes.subarray(audioStart) : audioBytes;
     const finalBytes = concatBytes([header, body, rawAudio]);
 
-    await FileSystem.writeAsStringAsync(mp3Uri, uint8ArrayToBase64(finalBytes), {
-      encoding: FileSystem.EncodingType.Base64,
-    });
+    const tmpUri = `${mp3Uri}.tmp_${Date.now()}`;
+    try {
+      await FileSystem.writeAsStringAsync(tmpUri, uint8ArrayToBase64(finalBytes), {
+        encoding: FileSystem.EncodingType.Base64,
+      });
+      await FileSystem.moveAsync({ from: tmpUri, to: mp3Uri });
+    } catch (e) {
+      await FileSystem.deleteAsync(tmpUri, { idempotent: true }).catch(() => {});
+      throw e;
+    }
     return true;
-  } catch {
+  } catch (e) {
+    console.warn('[id3Writer] embedId3TagsAndCover failed:', e);
     return false;
   }
 }

@@ -24,11 +24,23 @@ export function needsThumb(t: TrackFile): boolean {
 }
 
 const memo = new Map<string, string | null>();
+const inFlight = new Map<string, Promise<string | null>>();
 const MEMO_MAX = 12;
 
 function memoSet(key: string, val: string | null) {
   memo.set(key, val);
   if (memo.size > MEMO_MAX) memo.delete(memo.keys().next().value as string);
+}
+
+/** Сбрасывает кэш оригиналов обложек (после редактирования тегов или очистки кэша) */
+export function invalidateArtworkCache(trackId?: string) {
+  if (trackId) {
+    memo.delete(trackId);
+    inFlight.delete(trackId);
+  } else {
+    memo.clear();
+    inFlight.clear();
+  }
 }
 
 /** Мгновенное синхронное получение уже прочитанного оригинала обложки (без мигания при перелистывании) */
@@ -59,30 +71,42 @@ export async function getFullArtwork(t: TrackFile): Promise<string | null> {
     return t.artworkUri ?? null;
   }
 
-  // 1. Нативный Swift метод (быстро, аппаратно)
-  if (WoufyFX?.nativeExtractArtwork) {
+  const existing = inFlight.get(key);
+  if (existing) return existing;
+
+  const task = (async (): Promise<string | null> => {
+    // 1. Нативный Swift метод (быстро, аппаратно)
+    if (WoufyFX?.nativeExtractArtwork) {
+      try {
+        const uri = await WoufyFX.nativeExtractArtwork(t.uri, originalsDir());
+        if (uri) {
+          memoSet(key, uri);
+          return uri;
+        }
+      } catch (e) {
+        console.warn('[artwork] nativeExtractArtwork failed:', e);
+      }
+    }
+
+    // 2. JS fallback: читаем оригинальные несжатые байты обложки из тегов во временный кэш originalsDir()
     try {
-      const uri = await WoufyFX.nativeExtractArtwork(t.uri, originalsDir());
-      if (uri) {
-        memoSet(key, uri);
-        return uri;
+      const meta = await parseAudioTags(t.uri, t.id, t.extension, originalsDir());
+      if (meta.artworkUri) {
+        memoSet(key, meta.artworkUri);
+        return meta.artworkUri;
       }
     } catch (e) {
-      console.warn('[artwork] nativeExtractArtwork failed:', e);
+      console.warn('[artwork] JS parseAudioTags failed:', e);
     }
-  }
 
-  // 2. JS fallback: читаем оригинальные несжатые байты обложки из тегов во временный кэш originalsDir()
+    memoSet(key, null);
+    return t.artworkUri ?? null;
+  })();
+
+  inFlight.set(key, task);
   try {
-    const meta = await parseAudioTags(t.uri, t.id, t.extension, originalsDir());
-    if (meta.artworkUri) {
-      memoSet(key, meta.artworkUri);
-      return meta.artworkUri;
-    }
-  } catch (e) {
-    console.warn('[artwork] JS parseAudioTags failed:', e);
+    return await task;
+  } finally {
+    inFlight.delete(key);
   }
-
-  memoSet(key, null);
-  return t.artworkUri ?? null;
 }

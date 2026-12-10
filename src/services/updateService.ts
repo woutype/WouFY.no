@@ -75,6 +75,7 @@ export async function checkForUpdate(force = false): Promise<UpdateInfo> {
   let ipaUrl = '';
   let apkUrl = '';
   let releaseUrl = PUBLIC_REPO_RELEASES;
+  let fetchedAny = false;
 
   // 1. Сначала проверяем raw apps.json (мгновенно и без лимитов GitHub API)
   try {
@@ -82,6 +83,7 @@ export async function checkForUpdate(force = false): Promise<UpdateInfo> {
       headers: { 'Cache-Control': 'no-cache' },
     });
     if (res.ok) {
+      fetchedAny = true;
       const data = await res.json();
       const app = data?.apps?.[0];
       const latestEntry = app?.versions?.[0];
@@ -110,6 +112,7 @@ export async function checkForUpdate(force = false): Promise<UpdateInfo> {
       headers: { Accept: 'application/vnd.github+json' },
     });
     if (res.ok) {
+      fetchedAny = true;
       const rel = await res.json();
       const tagVer = String(rel?.tag_name || '').replace(/^v/i, '').trim();
       if (tagVer && compareVersions(tagVer, latestVersion) >= 0) {
@@ -135,7 +138,7 @@ export async function checkForUpdate(force = false): Promise<UpdateInfo> {
   }
 
   const hasUpdate = compareVersions(latestVersion, CURRENT_VERSION) > 0;
-  cachedUpdate = {
+  const result: UpdateInfo = {
     hasUpdate,
     currentVersion: CURRENT_VERSION,
     latestVersion,
@@ -144,7 +147,8 @@ export async function checkForUpdate(force = false): Promise<UpdateInfo> {
     apkUrl,
     releaseUrl,
   };
-  return cachedUpdate;
+  if (fetchedAny) cachedUpdate = result;
+  return result;
 }
 
 export async function installUpdate(
@@ -177,9 +181,15 @@ export async function installUpdate(
     const res = await dl.downloadAsync();
     onProgress?.(1);
 
-    if (res?.uri && WoufyFX?.installApk) {
+    const statusOk = Boolean(res && res.status >= 200 && res.status < 300);
+    const dlInfo = res?.uri ? await FileSystem.getInfoAsync(res.uri).catch(() => null) : null;
+    const sizeOk = Boolean(dlInfo?.exists && 'size' in dlInfo && (dlInfo.size ?? 0) > 100_000);
+
+    if (statusOk && sizeOk && res?.uri && WoufyFX?.installApk) {
       const ok = await WoufyFX.installApk(res.uri);
       if (ok) return;
+    } else if (res?.uri) {
+      await FileSystem.deleteAsync(res.uri, { idempotent: true }).catch(() => {});
     }
     await Linking.openURL(info.apkUrl);
     return;
