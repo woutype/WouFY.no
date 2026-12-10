@@ -1,9 +1,10 @@
 import React, { useEffect, useRef, useState } from 'react';
-import { Animated, StyleSheet, View } from 'react-native';
+import { Image, StyleSheet, View } from 'react-native';
 import { Ionicons } from '@expo/vector-icons';
 import { colors } from '../theme';
 import { TrackFile } from '../types';
-import { getArtistAvatar, getCachedArtistAvatar } from '../services/artistAvatars';
+import { getArtistAvatar, getCachedArtistAvatar, invalidateArtistAvatar } from '../services/artistAvatars';
+import { useNetworkSettings } from '../services/networkAccess';
 
 interface Props {
   artist: string;
@@ -12,28 +13,47 @@ interface Props {
 }
 
 export const ArtistAvatar: React.FC<Props> = React.memo(({ artist, tracks, size = 44 }) => {
+  const network = useNetworkSettings();
   const [uri, setUri] = useState<string | null>(() => getCachedArtistAvatar(artist));
-  const fadeAnim = useRef(new Animated.Value(uri ? 1 : 0)).current;
-  const loadedRef = useRef(Boolean(uri));
+  const [failed, setFailed] = useState(false);
+  const retriedRef = useRef(false);
+  const mountedRef = useRef(true);
   const tracksRef = useRef(tracks);
   tracksRef.current = tracks;
 
   useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
+
+  useEffect(() => {
     let active = true;
+    retriedRef.current = false;
+    setFailed(false);
+
     const cached = getCachedArtistAvatar(artist);
     if (cached) {
-      loadedRef.current = true;
       setUri(cached);
-      fadeAnim.setValue(1);
-      return;
+      // Если в кэше только remote URL (например из VERIFIED_ARTIST_AVATARS), тихо подкачаем и закэшируем локально
+      if (cached.startsWith('http')) {
+        getArtistAvatar(artist, tracksRef.current).then((local) => {
+          if (active && local && local !== cached) {
+            setFailed(false);
+            setUri(local);
+          }
+        });
+      }
+      return () => {
+        active = false;
+      };
     }
 
-    loadedRef.current = false;
     setUri(null);
-    fadeAnim.setValue(0);
-
     getArtistAvatar(artist, tracksRef.current).then((res) => {
       if (active && res) {
+        setFailed(false);
         setUri(res);
       }
     });
@@ -41,41 +61,43 @@ export const ArtistAvatar: React.FC<Props> = React.memo(({ artist, tracks, size 
     return () => {
       active = false;
     };
-  }, [artist, fadeAnim]);
+  }, [artist, network.internetAccessEnabled]);
 
-  const handleImageLoad = () => {
-    if (loadedRef.current) {
-      fadeAnim.setValue(1);
+  const handleError = () => {
+    if (!retriedRef.current) {
+      retriedRef.current = true;
+      invalidateArtistAvatar(artist);
+      setUri(null);
+      getArtistAvatar(artist, tracksRef.current).then((res) => {
+        if (!mountedRef.current) return;
+        if (res) {
+          setFailed(false);
+          setUri(res);
+        } else {
+          setFailed(true);
+        }
+      });
       return;
     }
-    loadedRef.current = true;
-    Animated.timing(fadeAnim, {
-      toValue: 1,
-      duration: 260,
-      useNativeDriver: true,
-    }).start();
+    setFailed(true);
+    setUri(null);
   };
 
   const rad = size / 2;
 
   return (
     <View style={[styles.avatarWrap, { width: size, height: size, borderRadius: rad }]}>
-      {/* Плейсхолдер: матовое стекло + силуэт */}
       <View style={[StyleSheet.absoluteFill, styles.avatarPlaceholder]}>
         <Ionicons name="person" size={Math.round(size * 0.44)} color={colors.accent} />
       </View>
-      {/* Плавное проявление официального фото поверх плейсхолдера после фактической загрузки */}
-      {uri ? (
-        <Animated.Image
+      {uri && !failed ? (
+        <Image
+          key={uri}
           source={{ uri }}
-          style={[StyleSheet.absoluteFill, { opacity: fadeAnim, borderRadius: rad }]}
+          style={{ width: size, height: size, borderRadius: rad }}
           resizeMode="cover"
-          onLoad={handleImageLoad}
-          onError={() => {
-            loadedRef.current = false;
-            fadeAnim.setValue(0);
-            setUri(null);
-          }}
+          fadeDuration={150}
+          onError={handleError}
         />
       ) : null}
     </View>

@@ -16,6 +16,14 @@
       "tintColor": "1ED760",
       "versions": [
         {
+          "version": "1.4.4",
+          "date": "2026-12-10",
+          "downloadURL": "https://github.com/woutype/WouFY.no/releases/download/v1.4.4/woufy.ipa",
+          "apkDownloadURL": "https://github.com/woutype/WouFY.no/releases/download/v1.4.4/woufy.apk",
+          "localizedDescription": "Исправлена загрузка и отображение аватаров артистов: мгновенный параллельный поиск Genius + Deezer без 28-секундного ожидания Apple Music, надёжный рендер Image без залипания opacity и авто-повтор при битом кэше",
+          "size": 12620000
+        },
+        {
           "version": "1.4.3",
           "date": "2026-12-10",
           "downloadURL": "https://github.com/woutype/WouFY.no/releases/download/v1.4.3/woufy.ipa",

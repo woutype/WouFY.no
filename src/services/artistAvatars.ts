@@ -181,7 +181,8 @@ async function cachePortraitLocally(norm: string, remoteUrl: string): Promise<st
     if (!dirInfo.exists) {
       await FileSystem.makeDirectoryAsync(AVATARS_IMG_DIR, { intermediates: true });
     }
-    const localPath = `${AVATARS_IMG_DIR}art_${hashStr(norm)}.jpg`;
+    const ext = /\.png(?:$|[?#])/i.test(remoteUrl) ? 'png' : 'jpg';
+    const localPath = `${AVATARS_IMG_DIR}art_${hashStr(norm)}.${ext}`;
     const res = await FileSystem.downloadAsync(remoteUrl, localPath, {
       headers: { 'User-Agent': SAFARI_UA },
     });
@@ -425,6 +426,18 @@ function scheduleSave(): void {
   }, 800);
 }
 
+export function invalidateArtistAvatar(artist: string): void {
+  const norm = normalizeArtist(artist);
+  if (!norm) return;
+  const prev = memoryCache.get(norm);
+  memoryCache.delete(norm);
+  failedAt.delete(norm);
+  if (prev && prev.startsWith('file://')) {
+    FileSystem.deleteAsync(prev, { idempotent: true }).catch(() => {});
+  }
+  scheduleSave();
+}
+
 export function getCachedArtistAvatar(artist: string): string | null {
   const norm = normalizeArtist(artist);
   if (!norm) return null;
@@ -494,25 +507,36 @@ export async function getArtistAvatar(artist: string, tracks?: TrackFile[]): Pro
       return stored;
     };
 
-    // 1. Параллельно Genius (работает в РФ без VPN, лучшее покрытие СНГ) и Apple Music Connect
-    const [geniusPic, applePic] = await Promise.all([
-      findGeniusPortrait(clean).catch(() => null),
+    // 1. Быстрые JSON API (Genius + Deezer) параллельно — отвечают за 200–400 мс без тяжелого HTML-скрейпинга.
+    // Возвращаем первый валидный портрет, не дожидаясь таймаутов Apple Music!
+    const fastPic = await new Promise<string | null>((resolve) => {
+      let pending = 2;
+      let resolved = false;
+      const done = (url: string | null) => {
+        if (resolved) return;
+        if (isValidArtistPortraitUrl(url)) {
+          resolved = true;
+          resolve(url);
+          return;
+        }
+        pending -= 1;
+        if (pending === 0) resolve(null);
+      };
+      findGeniusPortrait(clean).catch(() => null).then(done);
+      findDeezerArtistPortrait(clean).catch(() => null).then(done);
+    });
+    if (isValidArtistPortraitUrl(fastPic)) return saveAndReturn(fastPic);
+
+    // 2. Запасные источники: Apple Music Connect + TheAudioDB (только если Genius и Deezer не нашли)
+    const [applePic, audioDbPic] = await Promise.all([
       (async () => {
         const link = await findAppleArtistUrl(clean, sampleTitle);
         return link ? extractAppleMusicPortrait(link) : null;
       })().catch(() => null),
-    ]);
-
-    if (isValidArtistPortraitUrl(applePic)) return saveAndReturn(applePic);
-    if (isValidArtistPortraitUrl(geniusPic)) return saveAndReturn(geniusPic);
-
-    // 2. Запасные источники: TheAudioDB + Deezer
-    const [audioDbPic, deezerPic] = await Promise.all([
       findAudioDbPortrait(clean).catch(() => null),
-      findDeezerArtistPortrait(clean).catch(() => null),
     ]);
+    if (isValidArtistPortraitUrl(applePic)) return saveAndReturn(applePic);
     if (isValidArtistPortraitUrl(audioDbPic)) return saveAndReturn(audioDbPic);
-    if (isValidArtistPortraitUrl(deezerPic)) return saveAndReturn(deezerPic);
 
     failedAt.set(norm, Date.now());
     return null;
