@@ -16,6 +16,14 @@
       "tintColor": "1ED760",
       "versions": [
         {
+          "version": "1.4.6",
+          "date": "2026-12-12",
+          "downloadURL": "https://github.com/woutype/WouFY.no/releases/download/v1.4.6/woufy.ipa",
+          "apkDownloadURL": "https://github.com/woutype/WouFY.no/releases/download/v1.4.6/woufy.apk",
+          "localizedDescription": "Исправлено отображение локальных аватаров артистов на iOS (percent-encoding пробелов в Application%20Support и сброс битого кэша v8 → v9), приоритетный официальный Spotify Web API с точным поиском по связке «артист + трек → artist.id», таймаут 6.5с и автоматический переход на следующий источник (Spotify → Deezer → Apple Music → Fanart.tv/TheAudioDB → Genius) при недоступности CDN",
+          "size": 12620000
+        },
+        {
           "version": "1.4.5",
           "date": "2026-12-11",
           "downloadURL": "https://github.com/woutype/WouFY.no/releases/download/v1.4.5/woufy.ipa",

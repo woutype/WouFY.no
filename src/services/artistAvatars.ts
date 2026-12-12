@@ -4,8 +4,14 @@ import { TrackFile } from '../types';
 import { splitArtists } from './queueOrder';
 import { isInternetAccessEnabled } from './networkAccess';
 
-const AVATARS_FILE = `${DATA_DIR}artist_avatars_v8.json`;
-const AVATARS_IMG_DIR = `${DATA_DIR}artist_avatars/`;
+function encodeFileUri(uri: string): string {
+  if (!uri.startsWith('file://')) return uri;
+  return uri.replace(/ /g, '%20');
+}
+
+const SAFE_DATA_DIR = encodeFileUri(DATA_DIR);
+const AVATARS_FILE = `${SAFE_DATA_DIR}artist_avatars_v9.json`;
+const AVATARS_IMG_DIR = `${SAFE_DATA_DIR}artist_avatars/`;
 
 const SAFARI_UA =
   'Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Mobile/15E148 Safari/604.1';
@@ -205,32 +211,66 @@ function toBase64(input: string): string {
 }
 
 /**
- * Скачивает портрет локально в artist_avatars/<hash>.jpg с правильным User-Agent,
- * чтобы iOS <Image> открывал file:// мгновенно и никогда не получал HTTP 403.
+ * Скачивает портрет локально в artist_avatars/<hash>.jpg с таймаутом 6 сек и проверкой целостности.
+ * Возвращает корректно percent-encoded `file://` URI (без сырых пробелов в Application%20Support —
+ * иначе iOS <Image> возвращает nil из [NSURL URLWithString:] и показывает заглушку!),
+ * либо `null`, если CDN недоступен / заблокирован (чтобы перейти к следующему источнику).
  */
-async function cachePortraitLocally(norm: string, remoteUrl: string): Promise<string> {
+async function cachePortraitLocally(norm: string, remoteUrl: string): Promise<string | null> {
+  const ext = /\.png(?:$|[?#])/i.test(remoteUrl) ? 'png' : 'jpg';
+  const localPath = `${AVATARS_IMG_DIR}art_${hashStr(norm)}.${ext}`;
+  let resumable: FileSystem.DownloadResumable | null = null;
+  let timer: ReturnType<typeof setTimeout> | null = null;
+
   try {
     await ensureDataDir();
     const dirInfo = await FileSystem.getInfoAsync(AVATARS_IMG_DIR);
     if (!dirInfo.exists) {
       await FileSystem.makeDirectoryAsync(AVATARS_IMG_DIR, { intermediates: true });
     }
-    const ext = /\.png(?:$|[?#])/i.test(remoteUrl) ? 'png' : 'jpg';
-    const localPath = `${AVATARS_IMG_DIR}art_${hashStr(norm)}.${ext}`;
-    const res = await FileSystem.downloadAsync(remoteUrl, localPath, {
-      headers: { 'User-Agent': SAFARI_UA },
+
+    resumable = FileSystem.createDownloadResumable(remoteUrl, localPath, {
+      headers: {
+        'User-Agent': SAFARI_UA,
+        Accept: 'image/*,*/*;q=0.8',
+      },
     });
-    if (res.status >= 200 && res.status < 300) {
-      const info = await FileSystem.getInfoAsync(localPath);
+
+    const downloadPromise = resumable.downloadAsync();
+    const timeoutPromise = new Promise<null>((resolve) => {
+      timer = setTimeout(() => {
+        resumable?.cancelAsync().catch(() => {});
+        resolve(null);
+      }, 6500);
+    });
+
+    const res = await Promise.race([downloadPromise, timeoutPromise]);
+    if (timer) {
+      clearTimeout(timer);
+      timer = null;
+    }
+
+    if (res && res.status >= 200 && res.status < 300) {
+      const ct = (res.headers?.['content-type'] || res.headers?.['Content-Type'] || '').toLowerCase();
+      if (ct && (ct.includes('text/html') || ct.includes('application/json'))) {
+        await FileSystem.deleteAsync(localPath, { idempotent: true }).catch(() => {});
+        return null;
+      }
+      const savedUri = encodeFileUri(res.uri || localPath);
+      const info = await FileSystem.getInfoAsync(savedUri);
       if (info.exists && 'size' in info && (info.size ?? 0) > 1024) {
-        return localPath;
+        return savedUri;
       }
     }
     await FileSystem.deleteAsync(localPath, { idempotent: true }).catch(() => {});
   } catch {
-    // фоллбек на remoteUrl
+    if (timer) {
+      clearTimeout(timer);
+      timer = null;
+    }
+    await FileSystem.deleteAsync(localPath, { idempotent: true }).catch(() => {});
   }
-  return remoteUrl;
+  return null;
 }
 
 /**
@@ -258,7 +298,7 @@ async function findDeezerArtistPortrait(clean: string, sampleTitle?: string): Pr
 
   if (sampleTitle) {
     try {
-      const q = `artist:"${clean}" track:"${cleanTrackTitle(sampleTitle)}"`;
+      const q = `${clean} ${cleanTrackTitle(sampleTitle)}`;
       const trackUrl = `https://api.deezer.com/search?q=${encodeURIComponent(q)}&limit=8`;
       const res = await fetchWithTimeout(trackUrl, 4500);
       if (res.ok) {
@@ -295,6 +335,15 @@ async function extractAppleMusicPortrait(artistLinkUrl: string): Promise<string 
     if (!res.ok) return null;
     const html = (await res.text()).replace(/\\\//g, '/');
 
+    // Сначала og:image — это гарантированно портрет именно этого артиста (а не похожих артистов ниже по странице)
+    const ogMatch =
+      html.match(/<meta[^>]+property=["']og:image["'][^>]+content=["']([^"']+)["']/i) ||
+      html.match(/<meta[^>]+content=["']([^"']+)["'][^>]+property=["']og:image["']/i);
+    if (ogMatch?.[1]) {
+      const candidate = normalizeApplePortraitSize(ogMatch[1]);
+      if (isValidArtistPortraitUrl(candidate)) return candidate;
+    }
+
     // Жадный матч до закрывающей кавычки/пробела (внутри URL часто есть file_cropped.png/1000x1000bb.jpg)
     const amcMatches = html.match(
       /https:\/\/is\d+-ssl\.mzstatic\.com\/image\/thumb\/AMCArtistImages\d*\/[^"'\s<>\\]+/gi
@@ -304,14 +353,6 @@ async function extractAppleMusicPortrait(artistLinkUrl: string): Promise<string 
         const candidate = normalizeApplePortraitSize(m);
         if (isValidArtistPortraitUrl(candidate)) return candidate;
       }
-    }
-
-    const ogMatch =
-      html.match(/<meta[^>]+property=["']og:image["'][^>]+content=["']([^"']+)["']/i) ||
-      html.match(/<meta[^>]+content=["']([^"']+)["'][^>]+property=["']og:image["']/i);
-    if (ogMatch?.[1]) {
-      const candidate = normalizeApplePortraitSize(ogMatch[1]);
-      if (isValidArtistPortraitUrl(candidate)) return candidate;
     }
 
     const featMatch = html.match(
@@ -437,17 +478,63 @@ async function getSpotifyAccessToken(): Promise<string | null> {
   return spotifyTokenPromise;
 }
 
-async function findSpotifyArtistPortrait(clean: string): Promise<string | null> {
+async function findSpotifyArtistPortrait(clean: string, sampleTitle?: string): Promise<string | null> {
   const token = await getSpotifyAccessToken();
   if (!token) return null;
 
   const cleanNorm = normCompare(clean);
+  const authHeaders = {
+    Authorization: `Bearer ${token}`,
+    Accept: 'application/json',
+  };
+
+  // 1. Сначала точный поиск по паре "артист + реальный трек из библиотеки" -> точный artist.id (100% без путаницы тёзок)
+  if (sampleTitle) {
+    try {
+      const cleanedTitle = cleanTrackTitle(sampleTitle);
+      const q = `${clean} ${cleanedTitle}`.trim();
+      const trackUrl = `https://api.spotify.com/v1/search?q=${encodeURIComponent(q)}&type=track&limit=8`;
+      const res = await fetchWithTimeout(trackUrl, 5500, authHeaders);
+      if (res.status === 401) {
+        spotifyToken = null;
+        spotifyTokenExpiresAt = 0;
+        return null;
+      }
+      if (res.ok) {
+        const json = await res.json();
+        const tracks: any[] = json?.tracks?.items || [];
+        let matchedArtistId: string | null = null;
+        for (const tr of tracks) {
+          if (!tr?.name || !titlesOverlap(tr.name, sampleTitle)) continue;
+          const artists: any[] = tr?.artists || [];
+          const hit = artists.find((a) => a?.id && a?.name && normCompare(a.name) === cleanNorm);
+          if (hit?.id) {
+            matchedArtistId = hit.id;
+            break;
+          }
+        }
+        if (matchedArtistId) {
+          const artRes = await fetchWithTimeout(
+            `https://api.spotify.com/v1/artists/${encodeURIComponent(matchedArtistId)}`,
+            5500,
+            authHeaders
+          );
+          if (artRes.ok) {
+            const artJson = await artRes.json();
+            const pic = artJson?.images?.[0]?.url;
+            if (isValidArtistPortraitUrl(pic)) return pic;
+          }
+        }
+      }
+    } catch {
+      // ignore and fall through to artist search
+    }
+  }
+
+  // 2. Поиск напрямую по имени артиста (сортировка по followers / popularity)
   try {
     const url = `https://api.spotify.com/v1/search?q=${encodeURIComponent(clean)}&type=artist&limit=10`;
-    const res = await fetchWithTimeout(url, 5500, {
-      Authorization: `Bearer ${token}`,
-      Accept: 'application/json',
-    });
+    const res = await fetchWithTimeout(url, 5500, authHeaders);
     if (res.status === 401) {
       spotifyToken = null;
       spotifyTokenExpiresAt = 0;
@@ -598,7 +685,7 @@ function setMemoryCache(key: string, val: string) {
 function rebaseAvatarPath(uri: string): string {
   if (!uri.startsWith('file://')) return uri;
   const fileName = uri.split('/').pop();
-  return fileName ? `${AVATARS_IMG_DIR}${fileName}` : uri;
+  return fileName ? encodeFileUri(`${AVATARS_IMG_DIR}${fileName}`) : encodeFileUri(uri);
 }
 
 export function initArtistAvatars(): Promise<void> {
@@ -695,9 +782,10 @@ export async function getArtistAvatar(artist: string, tracks?: TrackFile[]): Pro
   if (verified) {
     if (!isInternetAccessEnabled()) return null;
     const local = await cachePortraitLocally(norm, verified);
-    setMemoryCache(norm, local);
+    const resolved = local ?? verified;
+    setMemoryCache(norm, resolved);
     scheduleSave();
-    return local;
+    return resolved;
   }
 
   const now = Date.now();
@@ -720,34 +808,47 @@ export async function getArtistAvatar(artist: string, tracks?: TrackFile[]): Pro
     const artistTracks = findArtistTracks(norm, tracks);
     const sampleTitle = artistTracks.find((t) => t.title && t.title.trim().length > 0)?.title?.trim();
 
-    const saveAndReturn = async (remoteUrl: string) => {
+    let fallbackRemote: string | null = null;
+
+    const tryCandidate = async (remoteUrl: string | null): Promise<string | null> => {
+      if (!isValidArtistPortraitUrl(remoteUrl)) return null;
+      if (!fallbackRemote) fallbackRemote = remoteUrl;
+      const local = await cachePortraitLocally(norm, remoteUrl);
+      if (!local) return null;
       failedAt.delete(norm);
-      const stored = await cachePortraitLocally(norm, remoteUrl);
-      setMemoryCache(norm, stored);
+      setMemoryCache(norm, local);
       scheduleSave();
-      return stored;
+      return local;
     };
 
-    // Строгий порядок приоритета источников:
-    // 1. Deezer API (1000x1000, без авторизации)
-    const deezerPic = await findDeezerArtistPortrait(clean, sampleTitle);
-    if (isValidArtistPortraitUrl(deezerPic)) return saveAndReturn(deezerPic);
+    // Строгий порядок приоритета источников; если CDN источника недоступен/не скачался — переходим к следующему:
+    // 1. Spotify Web API (640x640, официальные портреты по точному artist.id через трек; пропускается за 0 мс если нет ключей)
+    const spotifyLocal = await tryCandidate(await findSpotifyArtistPortrait(clean, sampleTitle));
+    if (spotifyLocal) return spotifyLocal;
 
-    // 2. Apple Music (iTunes + AMCArtistImages / og:image, до 1000x1000, без авторизации)
-    const applePic = await findAppleMusicPortrait(clean, sampleTitle);
-    if (isValidArtistPortraitUrl(applePic)) return saveAndReturn(applePic);
+    // 2. Deezer API (1000x1000, без авторизации)
+    const deezerLocal = await tryCandidate(await findDeezerArtistPortrait(clean, sampleTitle));
+    if (deezerLocal) return deezerLocal;
 
-    // 3. Spotify Web API (640x640, если заданы EXPO_PUBLIC_SPOTIFY_CLIENT_ID / SECRET)
-    const spotifyPic = await findSpotifyArtistPortrait(clean);
-    if (isValidArtistPortraitUrl(spotifyPic)) return saveAndReturn(spotifyPic);
+    // 3. Apple Music (iTunes + og:image / AMCArtistImages, до 1000x1000, без авторизации)
+    const appleLocal = await tryCandidate(await findAppleMusicPortrait(clean, sampleTitle));
+    if (appleLocal) return appleLocal;
 
     // 4. Fanart.tv / TheAudioDB (1000x1000+, публичный ключ TheAudioDB 123 + опциональный Fanart.tv)
-    const fanartAudioDbPic = await findFanartOrAudioDbPortrait(clean);
-    if (isValidArtistPortraitUrl(fanartAudioDbPic)) return saveAndReturn(fanartAudioDbPic);
+    const fanartAudioDbLocal = await tryCandidate(await findFanartOrAudioDbPortrait(clean));
+    if (fanartAudioDbLocal) return fanartAudioDbLocal;
 
     // 5. Genius (тихий запасной фоллбек для СНГ/нишевых артистов)
-    const geniusPic = await findGeniusPortrait(clean);
-    if (isValidArtistPortraitUrl(geniusPic)) return saveAndReturn(geniusPic);
+    const geniusLocal = await tryCandidate(await findGeniusPortrait(clean));
+    if (geniusLocal) return geniusLocal;
+
+    // Если локальная запись на диск не удалась, но URL найден — отдаём remote URL
+    if (fallbackRemote) {
+      failedAt.delete(norm);
+      setMemoryCache(norm, fallbackRemote);
+      scheduleSave();
+      return fallbackRemote;
+    }
 
     failedAt.set(norm, Date.now());
     return null;
