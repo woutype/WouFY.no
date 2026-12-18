@@ -6,9 +6,11 @@ import QuartzCore
 /// Один «плеер с эффектами» на AVAudioEngine.
 ///
 /// Цепочка:
-///   playerNode → timePitch → panMix ──┬── (Dry: чистый сигнал) ──────────────────────────┐
-///                                      └── (Wet: wetEQ [HP 210Hz + LP 6.2kHz] → reverb) ──┴→ mainMixer
+///   playerNode → sourceMix → timePitch → djEQ → [mashupUnit] → panMix ──┬── (Dry: чистый сигнал) ──────────────────────────┐
+///                                                                       └── (Wet: wetEQ [HP 210Hz + LP 6.2kHz] → reverb) ──┴→ mainMixer
 ///
+///  • sourceMix — фиксирует формат остальной цепочки (44.1/48 кГц стерео), поэтому смена частоты/каналов файла переподключает
+///    только playerNode → sourceMix без остановки AVAudioEngine и без пересоздания timePitch/reverb/mashupUnit;
 ///  • timePitch — темп и высота тона (Slowed / Speed Up / подгон BPM при склейке) без рваного звука;
 ///  • panMix — 8D: звук плавно «перетекает» из уха в ухо (панорама), работает и на колонках;
 ///  • wetEQ + reverb — чистый концертный зал (параллельный посыл без грязи в басах и металлического шипения в верхах).
@@ -41,6 +43,7 @@ final class FXPlayer: @unchecked Sendable {
 
   private let engine = AVAudioEngine()
   private let node = AVAudioPlayerNode()
+  private let sourceMix = AVAudioMixerNode()
   private let timePitch = AVAudioUnitTimePitch()
   private let djEQ = AVAudioUnitEQ(numberOfBands: 3)
   private var mashupUnit: AVAudioUnit?
@@ -55,6 +58,7 @@ final class FXPlayer: @unchecked Sendable {
   private var file: AVAudioFile?
   private var duration: Double = 0
   private var fileRate: Double = 44100
+  private var graphFormat: AVAudioFormat?
   private var connectedFormat: AVAudioFormat?
   private var lastMashupAttached = false
   private var generation = 0
@@ -156,6 +160,7 @@ final class FXPlayer: @unchecked Sendable {
 
   private func setupGraph() {
     engine.attach(node)
+    engine.attach(sourceMix)
     engine.attach(timePitch)
     engine.attach(djEQ)
     engine.attach(panMix)
@@ -163,6 +168,8 @@ final class FXPlayer: @unchecked Sendable {
     engine.attach(wetEQ)
     engine.attach(reverb)
     engine.attach(wetMix)
+
+    sourceMix.outputVolume = 1.0
 
     // 3-полосный клубный DJ-эквалайзер для мэшап-склейки (по умолчанию в bypass — 0% нагрузки)
     let lowBand = djEQ.bands[0]
@@ -188,6 +195,13 @@ final class FXPlayer: @unchecked Sendable {
     let sr = engine.outputNode.outputFormat(forBus: 0).sampleRate
     let rateForGraph = sr > 0 ? sr : 44100
     guard let stereoFmt = AVAudioFormat(standardFormatWithSampleRate: rateForGraph, channels: 2) else { return }
+    graphFormat = stereoFmt
+
+    // Фиксированная стерео-цепочка подключается ОДИН РАЗ (sourceMix сам ресемплит и апмиксит входной формат файла)
+    engine.connect(sourceMix, to: timePitch, format: stereoFmt)
+    engine.connect(timePitch, to: djEQ, format: stereoFmt)
+    engine.connect(djEQ, to: panMix, format: stereoFmt)
+    lastMashupAttached = false
 
     // Параллельный посыл: чистый сигнал идёт через dryMix, а в зал (reverb) уходит отфильтрованная копия
     let dryPoint = AVAudioConnectionPoint(node: dryMix, bus: 0)
@@ -237,38 +251,48 @@ final class FXPlayer: @unchecked Sendable {
         if let au = unit.auAudioUnit as? MashupStemAU {
           au.setMashupMode(vocalIsolate: self.pendingVocalIsolate, beatIsolate: self.pendingBeatIsolate)
         }
-        // Если файл уже загружен, но плеер на паузе — пересоединяем граф сразу (остановив движок, чтобы не сломать schedule)
-        if let f = self.file, !self.wantsPlay {
+        // Врезаем mashupUnit в фиксированный стерео-граф, если плеер не играет сейчас (один раз за жизнь плеера)
+        if !self.wantsPlay {
           if self.engine.isRunning {
             self.engine.stop()
             self.engineIdlePaused = true
           }
-          self.connectSource(format: f.processingFormat)
-          self.needsReschedule = true
+          self.connectDownstream(withMashup: true)
+          if self.file != nil {
+            self.needsReschedule = true
+          }
         }
       }
     }
   }
 
-  /// Соединяет источник с цепочкой под формат конкретного файла (разные треки — разная частота дискретизации)
-  private func connectSource(format: AVAudioFormat) {
-    engine.disconnectNodeOutput(node)
-    engine.disconnectNodeOutput(timePitch)
+  /// Врезает или убирает mashupUnit на фиксированном стерео-участке djEQ → [mashupUnit] → panMix
+  private func connectDownstream(withMashup: Bool) {
+    guard let stereoFmt = graphFormat else { return }
     engine.disconnectNodeOutput(djEQ)
     if let mu = mashupUnit {
       engine.disconnectNodeOutput(mu)
     }
-    engine.connect(node, to: timePitch, format: format)
-    engine.connect(timePitch, to: djEQ, format: format)
-    let useMashup = mashupUnit != nil && format.channelCount == 2
-    if let mu = mashupUnit, useMashup {
-      engine.connect(djEQ, to: mu, format: format)
-      engine.connect(mu, to: panMix, format: format)
+    if withMashup, let mu = mashupUnit {
+      engine.connect(djEQ, to: mu, format: stereoFmt)
+      engine.connect(mu, to: panMix, format: stereoFmt)
+      lastMashupAttached = true
     } else {
-      engine.connect(djEQ, to: panMix, format: format)
+      engine.connect(djEQ, to: panMix, format: stereoFmt)
+      lastMashupAttached = false
     }
+  }
+
+  /// Переподключает ТОЛЬКО playerNode → sourceMix под формат конкретного файла.
+  /// Остальной граф (timePitch/djEQ/mashupUnit/reverb) не пересоздаётся; engine останавливаем только при смене формата,
+  /// чтобы CoreAudio не бросал NSException при изменении формата соединения на запущенном графе.
+  private func connectSource(format: AVAudioFormat) {
+    if engine.isRunning {
+      engine.stop()
+    }
+    engine.disconnectNodeOutput(node)
+    engine.connect(node, to: sourceMix, format: format)
     connectedFormat = format
-    lastMashupAttached = useMashup
   }
 
   private func startEngineIfNeeded() {
@@ -340,8 +364,8 @@ final class FXPlayer: @unchecked Sendable {
   }
 
   /// Применяет уже открытый AVAudioFile на main-потоке.
-  /// Если формат (частота/каналы) совпадает с текущим и движок уже запущен — НЕ пересобирает граф и НЕ перезапускает AVAudioEngine!
-  /// Это сокращает переключение треков с ~400–800 мс до ~5–15 мс.
+  /// НИКОГДА не останавливает AVAudioEngine и не пересобирает timePitch/reverb/mashupUnit при смене формата (44.1↔48 кГц, моно↔стерео):
+  /// переподключает только playerNode → sourceMix, поэтому переключение треков занимает ~5–15 мс.
   func applyLoadedFile(_ f: AVAudioFile, autoPlay: Bool = false, seekTo: Double = 0) -> Double {
     cancelIdlePause()
     wantsPlay = false
@@ -351,12 +375,9 @@ final class FXPlayer: @unchecked Sendable {
     node.stop()
     stopSpatialTimer()
 
+    f.framePosition = 0
     let fmt = f.processingFormat
-    let wantMashup = mashupUnit != nil && fmt.channelCount == 2
-    let sameFormat = connectedFormat == fmt && lastMashupAttached == wantMashup
-
-    if !sameFormat {
-      if engine.isRunning { engine.stop() }
+    if connectedFormat != fmt {
       connectSource(format: fmt)
     }
 
@@ -386,10 +407,28 @@ final class FXPlayer: @unchecked Sendable {
     return duration
   }
 
-  /// Загружает файл синхронно (совместимость), возвращает длительность (сек)
-  func load(url: URL) throws -> Double {
-    let f = try FXPlayer.openAudioFile(url: url)
+  /// Загружает файл (использует предзагруженный AVAudioFile за 0 мс, если передан), возвращает длительность (сек)
+  func load(url: URL, preloadedFile: AVAudioFile? = nil) throws -> Double {
+    let f: AVAudioFile
+    if let pre = preloadedFile {
+      pre.framePosition = 0
+      f = pre
+    } else {
+      f = try FXPlayer.openAudioFile(url: url)
+    }
     return applyLoadedFile(f, autoPlay: false, seekTo: 0)
+  }
+
+  /// Атомарная загрузка и старт (с опциональным предзагруженным AVAudioFile для открытия за 0 мс)
+  func loadAndPlay(url: URL, seekTo: Double = 0, preloadedFile: AVAudioFile? = nil) throws -> Double {
+    let f: AVAudioFile
+    if let pre = preloadedFile {
+      pre.framePosition = 0
+      f = pre
+    } else {
+      f = try FXPlayer.openAudioFile(url: url)
+    }
+    return applyLoadedFile(f, autoPlay: true, seekTo: seekTo)
   }
 
   private func schedule(from pos: Double) {
@@ -650,13 +689,12 @@ final class FXPlayer: @unchecked Sendable {
         au.setMashupMode(vocalIsolate: v, beatIsolate: b)
       }
       // Если MashupStemAU догрузился уже во время воспроизведения и ещё не врезан в граф — врезаем при первом активном использовании
-      if (v > 0.001 || b > 0.001), self.mashupUnit != nil, !self.lastMashupAttached,
-         let f = self.file, f.processingFormat.channelCount == 2 {
+      if (v > 0.001 || b > 0.001), self.mashupUnit != nil, !self.lastMashupAttached {
         let pos = self.currentTime()
         let was = self.wantsPlay
         if self.engine.isRunning { self.engine.stop() }
-        self.connectSource(format: f.processingFormat)
-        if was {
+        self.connectDownstream(withMashup: true)
+        if was, self.file != nil {
           self.engineIdlePaused = false
           self.needsReschedule = false
           self.startEngineIfNeeded()

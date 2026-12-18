@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useRef } from 'react';
+import React, { useEffect, useLayoutEffect, useMemo, useRef } from 'react';
 import { Animated, PanResponder, Pressable, StyleSheet, View } from 'react-native';
 import * as Haptics from 'expo-haptics';
 import { TrackFile } from '../types';
@@ -51,31 +51,42 @@ export const ArtworkCarousel: React.FC<Props> = ({
   const panX = useRef(new Animated.Value(0)).current;
   const nRef = useRef(n);
   nRef.current = n;
+  const sizeRef = useRef(size);
+  sizeRef.current = size;
   const cbs = useRef({ onNext, onPrevious, onDragDownGrant, onDragDownMove, onDragDownRelease });
   cbs.current = { onNext, onPrevious, onDragDownGrant, onDragDownMove, onDragDownRelease };
   const dragMode = useRef<'none' | 'horizontal' | 'vertical'>('none');
-  const isAnimating = useRef(false);
-  const skipNextEffectRef = useRef(false);
+  const lastDragX = useRef(0);
+  const pendingSwipeRef = useRef<{ dir: 1 | -1; releaseX: number } | null>(null);
+  const swipeFallbackTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const currentTrack = n > 0 ? queue[index >= 0 && index < n ? index : 0] : undefined;
   const currentTrackId = currentTrack?.id;
   const prevIndexRef = useRef(index);
   const prevTrackIdRef = useRef(currentTrackId);
 
   useEffect(() => {
+    return () => {
+      if (swipeFallbackTimerRef.current) {
+        clearTimeout(swipeFallbackTimerRef.current);
+        swipeFallbackTimerRef.current = null;
+      }
+    };
+  }, []);
+
+  useLayoutEffect(() => {
     const prev = prevIndexRef.current;
     const prevId = prevTrackIdRef.current;
     prevIndexRef.current = index;
     prevTrackIdRef.current = currentTrackId;
 
-    const wasSwipeCommit = skipNextEffectRef.current;
-    skipNextEffectRef.current = false;
-
     // Если играющий трек не менялся (например, включили Shuffle или переставили очередь) — не дёргаем обложку
     if (!prevId || prevId === currentTrackId) return;
 
-    if (wasSwipeCommit || isAnimating.current) {
-      // Переключение произошло от жеста пальцем (жест уже сам анимировал смещение)
-      return;
+    const pending = pendingSwipeRef.current;
+    pendingSwipeRef.current = null;
+    if (swipeFallbackTimerRef.current) {
+      clearTimeout(swipeFallbackTimerRef.current);
+      swipeFallbackTimerRef.current = null;
     }
 
     if (nRef.current <= 1) {
@@ -83,10 +94,27 @@ export const ArtworkCarousel: React.FC<Props> = ({
       return;
     }
 
+    panX.stopAnimation();
+
+    if (pending) {
+      // Мгновенный свайп: переносим panX в непрерывную позицию нового центрального слота и доводим пружиной до 0
+      const startX =
+        pending.dir === 1
+          ? Math.min(STEP, Math.max(0, pending.releaseX + STEP))
+          : Math.max(-STEP, Math.min(0, pending.releaseX - STEP));
+      panX.setValue(startX);
+      Animated.spring(panX, {
+        toValue: 0,
+        useNativeDriver: true,
+        damping: 24,
+        stiffness: 280,
+        mass: 0.85,
+      }).start();
+      return;
+    }
+
     const isPrev = index !== prev && (prev - index + nRef.current) % nRef.current === 1;
     const isNext = (index - prev + nRef.current) % nRef.current === 1 || index === prev;
-
-    panX.stopAnimation();
 
     if (isNext) {
       // Кнопка «Следующий трек» (или автопереход / скип в Smart Shuffle): старая обложка уезжает влево, новая заезжает справа
@@ -127,12 +155,12 @@ export const ArtworkCarousel: React.FC<Props> = ({
     Animated.spring(playScale, { toValue: isPlaying ? 1 : 0.9, useNativeDriver: true, ...springs.sheet }).start();
   }, [isPlaying, playScale]);
 
-  // Стабильные интерполяции для 3 слотов (вычисляются 1 раз)
+  // Стабильные симметричные интерполяции для 3 слотов (непрерывны при мгновенной смене индекса)
   const centerOpacity = useMemo(
     () =>
       panX.interpolate({
-        inputRange: [-STEP, -STEP * 0.55, 0, STEP * 0.55, STEP],
-        outputRange: [0.2, 0.6, 1, 0.6, 0.2],
+        inputRange: [-STEP, -STEP * 0.5, 0, STEP * 0.5, STEP],
+        outputRange: [0, 0.5, 1, 0.5, 0],
         extrapolate: 'clamp',
       }),
     [panX, STEP]
@@ -160,7 +188,7 @@ export const ArtworkCarousel: React.FC<Props> = ({
   const leftOpacity = useMemo(
     () =>
       panX.interpolate({
-        inputRange: [0, STEP * 0.45, STEP],
+        inputRange: [0, STEP * 0.5, STEP],
         outputRange: [0, 0.5, 1],
         extrapolate: 'clamp',
       }),
@@ -189,7 +217,7 @@ export const ArtworkCarousel: React.FC<Props> = ({
   const rightOpacity = useMemo(
     () =>
       panX.interpolate({
-        inputRange: [-STEP, -STEP * 0.45, 0],
+        inputRange: [-STEP, -STEP * 0.5, 0],
         outputRange: [1, 0.5, 0],
         extrapolate: 'clamp',
       }),
@@ -216,7 +244,12 @@ export const ArtworkCarousel: React.FC<Props> = ({
       onPanResponderTerminationRequest: () => false,
       onPanResponderGrant: () => {
         dragMode.current = 'none';
-        isAnimating.current = false;
+        lastDragX.current = 0;
+        pendingSwipeRef.current = null;
+        if (swipeFallbackTimerRef.current) {
+          clearTimeout(swipeFallbackTimerRef.current);
+          swipeFallbackTimerRef.current = null;
+        }
         panX.stopAnimation();
       },
       onPanResponderMove: (_, g) => {
@@ -230,7 +263,9 @@ export const ArtworkCarousel: React.FC<Props> = ({
         }
         if (dragMode.current === 'horizontal') {
           const resist = nRef.current <= 1 ? 0.25 : 1;
-          panX.setValue(g.dx * resist);
+          const dx = g.dx * resist;
+          lastDragX.current = dx;
+          panX.setValue(dx);
         } else if (dragMode.current === 'vertical') {
           cbs.current.onDragDownMove?.(g.dy);
         }
@@ -239,26 +274,27 @@ export const ArtworkCarousel: React.FC<Props> = ({
         if (dragMode.current === 'vertical') {
           cbs.current.onDragDownRelease?.(g.dy, g.vy);
         } else if (dragMode.current === 'horizontal') {
-          const commit = Math.abs(g.dx) > size * 0.2 || Math.abs(g.vx) > 0.45;
+          const commit = Math.abs(g.dx) > sizeRef.current * 0.2 || Math.abs(g.vx) > 0.45;
           if (commit && nRef.current > 1) {
             const isNext = Math.abs(g.dx) > 15 ? g.dx < 0 : g.vx < 0;
             Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light);
-            isAnimating.current = true;
-            Animated.spring(panX, {
-              toValue: isNext ? -STEP : STEP,
-              useNativeDriver: true,
-              damping: 22,
-              stiffness: 280,
-              mass: 0.9,
-            }).start(({ finished }) => {
-              if (finished) {
-                skipNextEffectRef.current = true;
-                if (isNext) cbs.current.onNext();
-                else cbs.current.onPrevious();
+            pendingSwipeRef.current = { dir: isNext ? 1 : -1, releaseX: lastDragX.current };
+            if (swipeFallbackTimerRef.current) clearTimeout(swipeFallbackTimerRef.current);
+            swipeFallbackTimerRef.current = setTimeout(() => {
+              swipeFallbackTimerRef.current = null;
+              if (pendingSwipeRef.current) {
+                pendingSwipeRef.current = null;
+                Animated.spring(panX, {
+                  toValue: 0,
+                  useNativeDriver: true,
+                  damping: 22,
+                  stiffness: 260,
+                  mass: 1,
+                }).start();
               }
-              panX.setValue(0);
-              isAnimating.current = false;
-            });
+            }, 100);
+            if (isNext) cbs.current.onNext();
+            else cbs.current.onPrevious();
           } else {
             Animated.spring(panX, {
               toValue: 0,

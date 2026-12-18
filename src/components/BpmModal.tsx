@@ -1,6 +1,7 @@
 import React, { useEffect, useRef, useState } from 'react';
 import {
   Animated,
+  Keyboard,
   KeyboardAvoidingView,
   Modal,
   Platform,
@@ -13,7 +14,7 @@ import {
 import { Ionicons } from '@expo/vector-icons';
 import * as Haptics from 'expo-haptics';
 import { colors, type } from '../theme';
-import { Glass, PressableScale } from './ui';
+import { PressableScale } from './ui';
 
 interface Props {
   visible: boolean;
@@ -37,11 +38,13 @@ export const BpmModal: React.FC<Props> = ({
   onReset,
   onClose,
 }) => {
+  const [render, setRender] = useState(visible);
   const [input, setInput] = useState('');
   const [tapCount, setTapCount] = useState(0);
   const tapsRef = useRef<number[]>([]);
   const pulse = useRef(new Animated.Value(1)).current;
-  const modalScale = useRef(new Animated.Value(0.94)).current;
+  const backdropOpacity = useRef(new Animated.Value(visible ? 1 : 0)).current;
+  const modalScale = useRef(new Animated.Value(visible ? 1 : 0.94)).current;
   const currentBpmRef = useRef(currentBpm);
   currentBpmRef.current = currentBpm;
   const prevVisibleRef = useRef(false);
@@ -49,23 +52,53 @@ export const BpmModal: React.FC<Props> = ({
   useEffect(() => {
     const wasVisible = prevVisibleRef.current;
     prevVisibleRef.current = visible;
-    if (visible && !wasVisible) {
-      const bpmVal = currentBpmRef.current;
-      setInput(bpmVal ? String(Math.round(bpmVal * 10) / 10) : '');
-      setTapCount(0);
-      tapsRef.current = [];
-      modalScale.setValue(0.94);
-      Animated.spring(modalScale, {
-        toValue: 1,
-        useNativeDriver: true,
-        damping: 20,
-        stiffness: 280,
-        mass: 0.75,
-      }).start();
+    if (visible) {
+      setRender(true);
+      if (!wasVisible) {
+        const bpmVal = currentBpmRef.current;
+        setInput(bpmVal ? String(Math.round(bpmVal * 10) / 10) : '');
+        setTapCount(0);
+        tapsRef.current = [];
+        backdropOpacity.stopAnimation();
+        modalScale.stopAnimation();
+        backdropOpacity.setValue(0);
+        modalScale.setValue(0.94);
+        Animated.parallel([
+          Animated.timing(backdropOpacity, {
+            toValue: 1,
+            duration: 150,
+            useNativeDriver: true,
+          }),
+          Animated.spring(modalScale, {
+            toValue: 1,
+            useNativeDriver: true,
+            damping: 22,
+            stiffness: 300,
+            mass: 0.75,
+          }),
+        ]).start();
+      }
+    } else if (render) {
+      Animated.parallel([
+        Animated.timing(backdropOpacity, {
+          toValue: 0,
+          duration: 150,
+          useNativeDriver: true,
+        }),
+        Animated.timing(modalScale, {
+          toValue: 0.94,
+          duration: 150,
+          useNativeDriver: true,
+        }),
+      ]).start(({ finished }) => {
+        if (finished) setRender(false);
+      });
     }
-  }, [visible, modalScale]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [visible, backdropOpacity, modalScale]);
 
   const handleTap = () => {
+    Keyboard.dismiss();
     const now = Date.now();
     Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Medium);
 
@@ -124,15 +157,19 @@ export const BpmModal: React.FC<Props> = ({
   const parsed = parseFloat(input.replace(',', '.'));
   const canSave = isFinite(parsed) && parsed >= 40 && parsed <= 240;
 
+  if (!render) return null;
+
   return (
-    <Modal visible={visible} transparent animationType="fade" onRequestClose={onClose}>
+    <Modal visible transparent animationType="none" statusBarTranslucent onRequestClose={onClose}>
       <KeyboardAvoidingView
         style={styles.backdrop}
         behavior={Platform.OS === 'ios' ? 'padding' : undefined}
       >
-        <Pressable style={StyleSheet.absoluteFill} onPress={onClose} />
-        <Animated.View style={[styles.cardWrap, { transform: [{ scale: modalScale }] }]}>
-          <Glass radius={26} intensity={80} style={styles.card}>
+        <Animated.View style={[StyleSheet.absoluteFill, styles.backdropDim, { opacity: backdropOpacity }]}>
+          <Pressable style={StyleSheet.absoluteFill} onPress={onClose} />
+        </Animated.View>
+        <Animated.View style={[styles.cardWrap, { opacity: backdropOpacity, transform: [{ scale: modalScale }] }]}>
+          <View style={styles.card}>
             <View style={styles.inner}>
               <Text style={styles.title}>BPM трека</Text>
               {trackTitle ? (
@@ -192,12 +229,16 @@ export const BpmModal: React.FC<Props> = ({
               <View style={styles.actions}>
                 <PressableScale onPress={handleReset} scaleTo={0.95} style={styles.actionBtn}>
                   <View style={[styles.btnPill, styles.btnDanger]}>
-                    <Text style={styles.btnDangerText}>Сбросить</Text>
+                    <Text style={styles.btnDangerText} numberOfLines={1} adjustsFontSizeToFit minimumFontScale={0.82}>
+                      Сбросить
+                    </Text>
                   </View>
                 </PressableScale>
                 <PressableScale onPress={onClose} scaleTo={0.95} style={styles.actionBtn}>
                   <View style={styles.btnPill}>
-                    <Text style={styles.btnCancelText}>Отмена</Text>
+                    <Text style={styles.btnCancelText} numberOfLines={1} adjustsFontSizeToFit minimumFontScale={0.82}>
+                      Отмена
+                    </Text>
                   </View>
                 </PressableScale>
                 <PressableScale
@@ -207,12 +248,14 @@ export const BpmModal: React.FC<Props> = ({
                   style={styles.actionBtn}
                 >
                   <View style={[styles.btnPill, styles.btnSave, !canSave && { opacity: 0.45 }]}>
-                    <Text style={styles.btnSaveText}>Сохранить</Text>
+                    <Text style={styles.btnSaveText} numberOfLines={1} adjustsFontSizeToFit minimumFontScale={0.82}>
+                      Сохранить
+                    </Text>
                   </View>
                 </PressableScale>
               </View>
             </View>
-          </Glass>
+          </View>
         </Animated.View>
       </KeyboardAvoidingView>
     </Modal>
@@ -222,13 +265,21 @@ export const BpmModal: React.FC<Props> = ({
 const styles = StyleSheet.create({
   backdrop: {
     flex: 1,
-    backgroundColor: 'rgba(0,0,0,0.58)',
     alignItems: 'center',
     justifyContent: 'center',
     paddingHorizontal: 22,
   },
+  backdropDim: {
+    backgroundColor: 'rgba(0,0,0,0.58)',
+  },
   cardWrap: { width: '100%', maxWidth: 360 },
-  card: { overflow: 'hidden' },
+  card: {
+    backgroundColor: 'rgba(22,22,26,0.96)',
+    borderWidth: 1,
+    borderColor: colors.strokeGlass,
+    borderRadius: 26,
+    overflow: 'hidden',
+  },
   inner: { padding: 20, gap: 14 },
   title: { ...type.headline, fontSize: 19, fontWeight: '700', color: colors.text, textAlign: 'center' },
   subtitle: { ...type.caption, color: colors.text2, textAlign: 'center', marginTop: -8 },
@@ -284,6 +335,7 @@ const styles = StyleSheet.create({
   btnPill: {
     height: 42,
     borderRadius: 14,
+    paddingHorizontal: 6,
     backgroundColor: 'rgba(255,255,255,0.09)',
     alignItems: 'center',
     justifyContent: 'center',

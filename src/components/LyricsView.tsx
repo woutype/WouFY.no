@@ -154,6 +154,10 @@ export const LyricsView: React.FC<Props> = React.memo(({ engine, track, duration
   const clipBtnAnim = useRef(new Animated.Value(0)).current;
   const canShowClipBtn = visible && !syncing && lines.length > 0;
   useEffect(() => {
+    if (!visible) {
+      clipBtnAnim.setValue(0);
+      return;
+    }
     Animated.spring(clipBtnAnim, {
       toValue: canShowClipBtn ? 1 : 0,
       damping: 20,
@@ -161,7 +165,7 @@ export const LyricsView: React.FC<Props> = React.memo(({ engine, track, duration
       mass: 0.8,
       useNativeDriver: true,
     }).start();
-  }, [canShowClipBtn, clipBtnAnim]);
+  }, [visible, canShowClipBtn, clipBtnAnim]);
 
   const setFollow = (v: boolean) => {
     follow.current = v;
@@ -209,7 +213,13 @@ export const LyricsView: React.FC<Props> = React.memo(({ engine, track, duration
 
   /* ───────── загрузка текста ───────── */
 
+  const loadedKeyRef = useRef<string>('');
+
   useEffect(() => {
+    if (!visible) return;
+    const trackKey = track ? `${track.id}|${track.lrcUri ?? ''}|${track.lyrics ?? ''}` : '';
+    if (trackKey && loadedKeyRef.current === trackKey) return;
+
     let cancelled = false;
     aligningFor.current = null;
     setAligning(false);
@@ -220,16 +230,19 @@ export const LyricsView: React.FC<Props> = React.memo(({ engine, track, duration
     ys.current = {};
     pendingScroll.current = null;
     if (!track) {
+      loadedKeyRef.current = '';
       setData(null);
       setSearching(false);
       return;
     }
     const cached = savedCache.get(track.id);
     if (cached) {
+      loadedKeyRef.current = trackKey;
       setData(cached);
       setSearching(false);
       return;
     }
+    setData(null);
 
     (async () => {
       // 1) быстро: встроенные источники (SYLT, .lrc, кэш, LRC в USLT) — без сети
@@ -245,6 +258,7 @@ export const LyricsView: React.FC<Props> = React.memo(({ engine, track, duration
       // сохранённый/свой синхронизированный .lrc — окончательный; всё остальное сначала сверяем с онлайн-базой
       if (local?.source === 'lrc-file' && local.synced) {
         savedCache.set(track.id, local);
+        loadedKeyRef.current = trackKey;
         setSearching(false);
         return;
       }
@@ -263,6 +277,7 @@ export const LyricsView: React.FC<Props> = React.memo(({ engine, track, duration
         } else if (local.synced) {
           savedCache.set(track.id, local);
         }
+        loadedKeyRef.current = trackKey;
       } catch (e) {
         console.warn('[lyrics] online load error:', e);
       } finally {
@@ -274,7 +289,7 @@ export const LyricsView: React.FC<Props> = React.memo(({ engine, track, duration
     return () => {
       cancelled = true;
     };
-  }, [track?.id, track?.lrcUri, track?.lyrics]); // eslint-disable-line react-hooks/exhaustive-deps
+  }, [visible, track?.id, track?.lrcUri, track?.lyrics]); // eslint-disable-line react-hooks/exhaustive-deps
 
   /**
    * Тайминги в базе не нашлись — подгоняем текст из файла по голосу в самом треке. Только когда вкладка «Текст» открыта
@@ -530,7 +545,7 @@ export const LyricsView: React.FC<Props> = React.memo(({ engine, track, duration
     <View style={{ flex: 1 }}>
       {data && (
         <View style={styles.statusRow}>
-          <Glass radius={13} style={{ height: 26 }}>
+          <Glass radius={13} style={styles.statusGlass}>
             <View style={styles.chip}>
               {searching || (aligning && !data.synced) ? (
                 <ActivityIndicator size="small" color={colors.text} style={{ transform: [{ scale: 0.6 }] }} />
@@ -585,7 +600,7 @@ export const LyricsView: React.FC<Props> = React.memo(({ engine, track, duration
         <ScrollView
           ref={scrollRef}
           onLayout={(e) => (viewH.current = e.nativeEvent.layout.height)}
-          contentContainerStyle={{ paddingHorizontal: 24, paddingTop: 12, paddingBottom: bottomPad + (syncing ? 120 : 40) }}
+          contentContainerStyle={{ paddingHorizontal: 24, paddingTop: 12, paddingBottom: bottomPad + (syncing ? 120 : 58) }}
           showsVerticalScrollIndicator={false}
           scrollEventThrottle={32}
           onScrollBeginDrag={() => {
@@ -623,7 +638,7 @@ export const LyricsView: React.FC<Props> = React.memo(({ engine, track, duration
         <LinearGradient pointerEvents="none" colors={['rgba(8,8,8,0)', 'rgba(8,8,8,0.8)']} style={[styles.fadeBottom, { height: Math.min(bottomPad, 110) }]} />
 
         {/* Плавно появляющаяся панель кнопок над мини-плеером («К текущей строке» + «WouFY Clip») */}
-        {!syncing && lines.length > 0 && (
+        {visible && !syncing && lines.length > 0 && (
           <Animated.View
             style={[
               styles.bottomFloatRow,
@@ -652,8 +667,8 @@ export const LyricsView: React.FC<Props> = React.memo(({ engine, track, duration
               <PressableScale onPress={resumeNow} scaleTo={0.95} haptic="light">
                 <Glass radius={999} intensity={65}>
                   <View style={styles.followPill}>
-                    <Ionicons name="locate" size={15} color={colors.text} />
-                    <Text style={styles.followText}>К строке</Text>
+                    <Ionicons name="locate" size={14} color={colors.text} />
+                    <Text style={styles.followText} numberOfLines={1}>К строке</Text>
                   </View>
                 </Glass>
               </PressableScale>
@@ -671,7 +686,7 @@ export const LyricsView: React.FC<Props> = React.memo(({ engine, track, duration
                   <View style={styles.clipIconCircle}>
                     <Ionicons name="sparkles" size={12} color={colors.onAccent} />
                   </View>
-                  <Text style={styles.clipBtnText}>WouFY Clip</Text>
+                  <Text style={styles.clipBtnText} numberOfLines={1}>WouFY Clip</Text>
                 </View>
               </Glass>
             </PressableScale>
@@ -688,7 +703,7 @@ export const LyricsView: React.FC<Props> = React.memo(({ engine, track, duration
                   <View style={styles.cardIconCircle}>
                     <Ionicons name="image" size={12} color={colors.text} />
                   </View>
-                  <Text style={styles.clipBtnText}>WouFY Card</Text>
+                  <Text style={styles.clipBtnText} numberOfLines={1}>WouFY Card</Text>
                 </View>
               </Glass>
             </PressableScale>
@@ -755,11 +770,12 @@ const styles = StyleSheet.create({
     paddingBottom: 4,
     transformOrigin: 'left center',
   },
-  statusRow: { flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', paddingHorizontal: 24, paddingBottom: 6 },
-  actionsRow: { flexDirection: 'row', alignItems: 'center', gap: 14 },
-  chip: { flex: 1, flexDirection: 'row', alignItems: 'center', gap: 6, paddingHorizontal: 10 },
+  statusRow: { flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', paddingHorizontal: 24, paddingBottom: 6, gap: 8 },
+  statusGlass: { height: 26, flexShrink: 1, minWidth: 0 },
+  actionsRow: { flexDirection: 'row', alignItems: 'center', gap: 10, flexShrink: 0 },
+  chip: { flexDirection: 'row', alignItems: 'center', gap: 6, paddingHorizontal: 10, height: 26 },
   dot: { width: 6, height: 6, borderRadius: 3 },
-  chipText: { ...type.caption, color: colors.text, fontSize: 11 },
+  chipText: { ...type.caption, color: colors.text, fontSize: 11, flexShrink: 1 },
   link: { ...type.body, fontWeight: '600', color: colors.text2, fontSize: 13 },
   empty: { flex: 1, alignItems: 'center', justifyContent: 'center', paddingHorizontal: 36, gap: 10 },
   emptyTitle: { ...type.title, color: colors.text },
@@ -775,23 +791,24 @@ const styles = StyleSheet.create({
   findBtnText: { ...type.headline, color: colors.onAccent, fontSize: 14 },
   bottomFloatRow: {
     position: 'absolute',
-    left: 12,
-    right: 12,
+    left: 10,
+    right: 10,
     flexDirection: 'row',
     alignItems: 'center',
     justifyContent: 'center',
-    gap: 8,
+    gap: 6,
   },
   fadeTop: { position: 'absolute', top: 0, left: 0, right: 0, height: 22 },
   fadeBottom: { position: 'absolute', bottom: 0, left: 0, right: 0 },
   followPill: {
     flexDirection: 'row',
     alignItems: 'center',
-    gap: 5,
-    paddingHorizontal: 12,
-    height: 38,
+    justifyContent: 'center',
+    gap: 4,
+    paddingHorizontal: 10,
+    height: 36,
   },
-  followText: { ...type.caption, color: colors.text, fontWeight: '700' },
+  followText: { ...type.caption, fontSize: 11.5, color: colors.text, fontWeight: '700' },
   clipBtnGlass: {
     shadowColor: '#000',
     shadowOffset: { width: 0, height: 6 },
@@ -802,23 +819,23 @@ const styles = StyleSheet.create({
   clipBtnInner: {
     flexDirection: 'row',
     alignItems: 'center',
-    gap: 7,
-    paddingLeft: 7,
-    paddingRight: 14,
-    height: 38,
+    gap: 6,
+    paddingLeft: 6,
+    paddingRight: 11,
+    height: 36,
   },
   clipIconCircle: {
-    width: 24,
-    height: 24,
-    borderRadius: 12,
+    width: 22,
+    height: 22,
+    borderRadius: 11,
     backgroundColor: colors.accent,
     alignItems: 'center',
     justifyContent: 'center',
   },
   cardIconCircle: {
-    width: 24,
-    height: 24,
-    borderRadius: 12,
+    width: 22,
+    height: 22,
+    borderRadius: 11,
     backgroundColor: 'rgba(255,255,255,0.18)',
     borderWidth: 1,
     borderColor: 'rgba(255,255,255,0.32)',
@@ -827,10 +844,10 @@ const styles = StyleSheet.create({
   },
   clipBtnText: {
     ...type.caption,
-    fontSize: 12.5,
+    fontSize: 12,
     color: colors.text,
     fontWeight: '800',
-    letterSpacing: 0.2,
+    letterSpacing: 0.15,
   },
   offsetBar: { paddingHorizontal: 24, paddingBottom: 6 },
   offsetInner: { flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', paddingHorizontal: 14, paddingVertical: 6 },

@@ -21,7 +21,7 @@ import { Ionicons } from '@expo/vector-icons';
 import * as Haptics from 'expo-haptics';
 import { DJSettings, FxSettings } from '../types';
 import { colors, type } from '../theme';
-import { Glass, PressableScale } from './ui';
+import { PressableScale } from './ui';
 import { fxDiagnostics } from '../services/fxPlayer';
 import { getStorageStats, purgeStorage, formatBytes, StorageInfo } from '../services/storageService';
 import { loadCachedTracks } from '../services/library';
@@ -136,6 +136,7 @@ export const SettingsModal: React.FC<Props> = React.memo(({
   const network = useNetworkSettings();
   const y = useRef(new Animated.Value(winH + 100)).current;
   const fade = useRef(new Animated.Value(0)).current;
+  const swipedClosedRef = useRef(false);
   const [scanning, setScanning] = useState(false);
   const [scanNote, setScanNote] = useState('');
   const [storageInfo, setStorageInfo] = useState<StorageInfo | null>(null);
@@ -148,14 +149,23 @@ export const SettingsModal: React.FC<Props> = React.memo(({
 
   useEffect(() => {
     if (visible) {
+      swipedClosedRef.current = false;
       setRender(true);
       getStorageStats().then(setStorageInfo).catch(() => {});
+      y.stopAnimation();
+      fade.stopAnimation();
       y.setValue(sheetOffRef.current);
+      fade.setValue(0);
       Animated.parallel([
         Animated.spring(y, { toValue: 0, useNativeDriver: true, damping: 26, stiffness: 230, mass: 1, overshootClamping: true }),
         Animated.timing(fade, { toValue: 1, duration: 240, easing: Easing.out(Easing.quad), useNativeDriver: true }),
       ]).start();
     } else if (render) {
+      if (swipedClosedRef.current) {
+        swipedClosedRef.current = false;
+        setRender(false);
+        return;
+      }
       Animated.parallel([
         Animated.timing(y, { toValue: sheetOffRef.current, duration: 240, easing: Easing.in(Easing.cubic), useNativeDriver: true }),
         Animated.timing(fade, { toValue: 0, duration: 220, useNativeDriver: true }),
@@ -169,20 +179,40 @@ export const SettingsModal: React.FC<Props> = React.memo(({
       onStartShouldSetPanResponder: () => true,
       onMoveShouldSetPanResponder: (_, g) => g.dy > 4 && Math.abs(g.dy) > Math.abs(g.dx),
       onPanResponderTerminationRequest: () => false,
-      onPanResponderGrant: () => y.stopAnimation(),
+      onPanResponderGrant: () => {
+        y.stopAnimation();
+        fade.stopAnimation();
+      },
       onPanResponderMove: (_, g) => {
-        if (g.dy > 0) y.setValue(g.dy);
+        if (g.dy > 0) {
+          y.setValue(g.dy);
+          fade.setValue(Math.max(0, 1 - g.dy / Math.max(1, sheetOffRef.current * 0.7)));
+        }
       },
       onPanResponderRelease: (_, g) => {
         if (g.dy > 90 || g.vy > 0.5) {
           Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light);
-          Animated.timing(y, { toValue: sheetOffRef.current, duration: 200, useNativeDriver: true }).start(() => onCloseRef.current());
+          swipedClosedRef.current = true;
+          Animated.parallel([
+            Animated.timing(y, { toValue: sheetOffRef.current, duration: 200, easing: Easing.in(Easing.cubic), useNativeDriver: true }),
+            Animated.timing(fade, { toValue: 0, duration: 180, useNativeDriver: true }),
+          ]).start(({ finished }) => {
+            if (!finished) return;
+            setRender(false);
+            onCloseRef.current();
+          });
         } else {
-          Animated.spring(y, { toValue: 0, useNativeDriver: true, damping: 22, stiffness: 260, mass: 0.9 }).start();
+          Animated.parallel([
+            Animated.spring(y, { toValue: 0, useNativeDriver: true, damping: 22, stiffness: 260, mass: 0.9 }),
+            Animated.timing(fade, { toValue: 1, duration: 160, useNativeDriver: true }),
+          ]).start();
         }
       },
       onPanResponderTerminate: () => {
-        Animated.spring(y, { toValue: 0, useNativeDriver: true, damping: 22, stiffness: 260, mass: 0.9 }).start();
+        Animated.parallel([
+          Animated.spring(y, { toValue: 0, useNativeDriver: true, damping: 22, stiffness: 260, mass: 0.9 }),
+          Animated.timing(fade, { toValue: 1, duration: 160, useNativeDriver: true }),
+        ]).start();
       },
     })
   ).current;
@@ -328,7 +358,7 @@ export const SettingsModal: React.FC<Props> = React.memo(({
 
           <ScrollView showsVerticalScrollIndicator={false} contentContainerStyle={styles.content}>
             {updateInfo?.hasUpdate && (
-              <Glass radius={28} style={{ marginTop: 8, marginBottom: 16 }}>
+              <View style={[styles.cardSurface, { borderRadius: 28, marginTop: 8, marginBottom: 16 }]}>
                 <View style={{ padding: 16 }}>
                   <View style={[styles.row, { paddingVertical: 0 }]}>
                     <View style={styles.info}>
@@ -358,7 +388,7 @@ export const SettingsModal: React.FC<Props> = React.memo(({
                     </View>
                   )}
                 </View>
-              </Glass>
+              </View>
             )}
 
             {/* ───── DJ-склейка ───── */}
@@ -371,7 +401,7 @@ export const SettingsModal: React.FC<Props> = React.memo(({
             />
 
             {settings.crossfadeEnabled && (
-              <Glass radius={26} style={{ marginTop: 6 }}>
+              <View style={[styles.cardSurface, { borderRadius: 26, marginTop: 6 }]}>
                 <View style={{ padding: 16 }}>
                   {!settings.mashupEnabled && (
                     <>
@@ -418,16 +448,21 @@ export const SettingsModal: React.FC<Props> = React.memo(({
                       />
                       <View style={styles.sliderHead}>
                         <Text style={styles.scale}>10 сек</Text>
-                        <Text style={styles.scale}>
-                          {(() => {
-                            const total = Math.min(60, Math.max(10, Math.round(settings.mashupDuration ?? 30)));
-                            const edge = Math.round(total * 0.2);
-                            const mid = total - edge * 2;
-                            return `Бит ${edge}с · Мэшап ${mid}с · Голос ${edge}с`;
-                          })()}
-                        </Text>
                         <Text style={styles.scale}>60 сек</Text>
                       </View>
+                      <Text
+                        style={styles.mashupBreakdown}
+                        numberOfLines={1}
+                        adjustsFontSizeToFit
+                        minimumFontScale={0.85}
+                      >
+                        {(() => {
+                          const total = Math.min(60, Math.max(10, Math.round(settings.mashupDuration ?? 30)));
+                          const edge = Math.round(total * 0.2);
+                          const mid = total - edge * 2;
+                          return `Бит ${edge}с · Мэшап ${mid}с · Голос ${edge}с`;
+                        })()}
+                      </Text>
                     </View>
                   )}
                   <ToggleRow
@@ -447,7 +482,7 @@ export const SettingsModal: React.FC<Props> = React.memo(({
                     />
                   )}
                 </View>
-              </Glass>
+              </View>
             )}
 
             <View style={styles.presets}>
@@ -482,7 +517,7 @@ export const SettingsModal: React.FC<Props> = React.memo(({
             />
 
             {fx.enabled && (
-              <Glass radius={26} style={{ marginTop: 6 }}>
+              <View style={[styles.cardSurface, { borderRadius: 26, marginTop: 6 }]}>
                 <View style={{ padding: 16 }}>
                   <ToggleRow
                     title="Реверберация"
@@ -538,7 +573,7 @@ export const SettingsModal: React.FC<Props> = React.memo(({
                     onChange={(v) => setFx({ speedUp: v, slowed: v ? false : fx.slowed })}
                   />
                 </View>
-              </Glass>
+              </View>
             )}
             {(fx.enabled || musicHaptics) && (
               <Text style={styles.note}>
@@ -601,7 +636,7 @@ export const SettingsModal: React.FC<Props> = React.memo(({
 
             {/* ───── Библиотека ───── */}
             <Text style={[styles.section, { marginTop: 26, marginBottom: 10 }]}>Библиотека</Text>
-            <Glass radius={999} style={{ marginBottom: 16 }}>
+            <View style={[styles.cardSurface, { borderRadius: 999, marginBottom: 16 }]}>
               <View style={[styles.row, { paddingVertical: 14, paddingHorizontal: 20 }]}>
                 <View style={styles.info}>
                   <Text style={styles.rowTitle}>
@@ -618,11 +653,11 @@ export const SettingsModal: React.FC<Props> = React.memo(({
                   {scanning ? <ActivityIndicator color={colors.text} /> : <Text style={styles.link}>Обновить</Text>}
                 </PressableScale>
               </View>
-            </Glass>
+            </View>
 
             {/* ───── Память и кэш ───── */}
             <Text style={[styles.section, { marginTop: 14, marginBottom: 10 }]}>Память и кэш</Text>
-            <Glass radius={999} style={{ marginBottom: 16 }}>
+            <View style={[styles.cardSurface, { borderRadius: 999, marginBottom: 16 }]}>
               <View style={[styles.row, { paddingVertical: 14, paddingHorizontal: 20 }]}>
                 <View style={styles.info}>
                   <Text style={styles.rowTitle}>
@@ -639,11 +674,11 @@ export const SettingsModal: React.FC<Props> = React.memo(({
                   {cleaningStorage ? <ActivityIndicator color={colors.text} /> : <Text style={styles.link}>Очистить</Text>}
                 </PressableScale>
               </View>
-            </Glass>
+            </View>
 
             {/* ───── Обновление приложения ───── */}
             <Text style={[styles.section, { marginTop: 14, marginBottom: 10 }]}>Обновление приложения</Text>
-            <Glass radius={28} style={{ marginBottom: 30 }}>
+            <View style={[styles.cardSurface, { borderRadius: 28, marginBottom: 30 }]}>
               <View style={{ paddingVertical: 14, paddingHorizontal: 20 }}>
                 <View style={[styles.row, { paddingVertical: 0 }]}>
                   <View style={styles.info}>
@@ -681,7 +716,7 @@ export const SettingsModal: React.FC<Props> = React.memo(({
                   </View>
                 )}
               </View>
-            </Glass>
+            </View>
           </ScrollView>
         </Animated.View>
       </View>
@@ -708,6 +743,13 @@ const styles = StyleSheet.create({
   sliderHead: { flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center' },
   badge: { ...type.mono, fontSize: 13, color: colors.text, fontWeight: '700' },
   scale: { ...type.caption, color: colors.text3 },
+  mashupBreakdown: { ...type.caption, fontSize: 11.5, color: colors.text2, textAlign: 'center', marginTop: 4 },
+  cardSurface: {
+    backgroundColor: 'rgba(255,255,255,0.075)',
+    borderWidth: 1,
+    borderColor: colors.strokeGlass,
+    overflow: 'hidden',
+  },
   presets: { flexDirection: 'row', gap: 10, marginTop: 14, width: '100%' },
   pill: { height: 44, width: '100%', borderRadius: 22, backgroundColor: 'rgba(255,255,255,0.07)', borderWidth: 1, borderColor: 'rgba(255,255,255,0.14)', alignItems: 'center', justifyContent: 'center' },
   pillOn: { backgroundColor: colors.accent, borderColor: colors.accent },

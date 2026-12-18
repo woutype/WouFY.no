@@ -108,6 +108,17 @@ public class WoufyFXModule: Module {
   private var directoryWatcher: DirectoryWatcher?
   private let watcherLock = NSLock()
 
+  // Потокобезопасный LRU-кэш предзагруженных AVAudioFile (cap = 2, ключ — resolved path)
+  private var preloadedFiles: [String: AVAudioFile] = [:]
+  private var preloadedOrder: [String] = []
+  private let preloadLock = NSLock()
+  private let maxPreloadedFiles = 2
+
+  // Кэш декодированных обложек экрана блокировки (cap = 2, строго на главной очереди)
+  private var artworkCache: [String: MPMediaItemArtwork] = [:]
+  private var artworkCacheOrder: [String] = []
+  private let maxArtworkCache = 2
+
   // Состояние Now Playing (читается и пишется строго на главной очереди)
   private var nowPlayingGeneration: Int = 0
   private var nowPlayingRate: Double = 0.0
@@ -122,6 +133,53 @@ public class WoufyFXModule: Module {
     playersLock.lock()
     defer { playersLock.unlock() }
     return players[id]
+  }
+
+  private func storePreloadedFile(_ file: AVAudioFile, forPath path: String) {
+    preloadLock.lock()
+    defer { preloadLock.unlock() }
+    preloadedFiles[path] = file
+    preloadedOrder.removeAll { $0 == path }
+    preloadedOrder.append(path)
+    while preloadedOrder.count > maxPreloadedFiles {
+      let oldest = preloadedOrder.removeFirst()
+      preloadedFiles.removeValue(forKey: oldest)
+    }
+  }
+
+  private func takePreloadedFile(forPath path: String) -> AVAudioFile? {
+    preloadLock.lock()
+    defer { preloadLock.unlock() }
+    guard let file = preloadedFiles.removeValue(forKey: path) else { return nil }
+    preloadedOrder.removeAll { $0 == path }
+    file.framePosition = 0
+    return file
+  }
+
+  private func hasPreloadedFile(forPath path: String) -> Bool {
+    preloadLock.lock()
+    defer { preloadLock.unlock() }
+    guard preloadedFiles[path] != nil else { return false }
+    preloadedOrder.removeAll { $0 == path }
+    preloadedOrder.append(path)
+    return true
+  }
+
+  private func cacheArtworkOnMain(_ art: MPMediaItemArtwork, forPath path: String) {
+    artworkCache[path] = art
+    artworkCacheOrder.removeAll { $0 == path }
+    artworkCacheOrder.append(path)
+    while artworkCacheOrder.count > maxArtworkCache {
+      let oldest = artworkCacheOrder.removeFirst()
+      artworkCache.removeValue(forKey: oldest)
+    }
+  }
+
+  private func cachedArtworkOnMain(forPath path: String) -> MPMediaItemArtwork? {
+    guard let art = artworkCache[path] else { return nil }
+    artworkCacheOrder.removeAll { $0 == path }
+    artworkCacheOrder.append(path)
+    return art
   }
 
   public func definition() -> ModuleDefinition {
@@ -157,16 +215,31 @@ public class WoufyFXModule: Module {
       p?.destroy()
     }
 
+    AsyncFunction("preloadFile") { (uri: String, promise: Promise) -> Void in
+      DispatchQueue.global(qos: .utility).async {
+        let url = parseLocalFileURL(uri)
+        let path = url.path
+        if self.hasPreloadedFile(forPath: path) {
+          promise.resolve()
+          return
+        }
+        if let f = try? FXPlayer.openAudioFile(url: url) {
+          self.storePreloadedFile(f, forPath: path)
+        }
+        promise.resolve()
+      }
+    }
+
     AsyncFunction("load") { (id: String, uri: String, promise: Promise) -> Void in
       guard let p = self.getPlayer(id) else {
         promise.resolve(0.0)
         return
       }
       let token = p.beginLoad()
-      let url = parseLocalFileURL(uri)
       DispatchQueue.global(qos: .userInteractive).async {
         do {
-          let f = try FXPlayer.openAudioFile(url: url)
+          let url = parseLocalFileURL(uri)
+          let f = try self.takePreloadedFile(forPath: url.path) ?? FXPlayer.openAudioFile(url: url)
           DispatchQueue.main.async {
             guard p.isLoadCurrent(token) else {
               promise.resolve(0.0)
@@ -187,10 +260,10 @@ public class WoufyFXModule: Module {
         return
       }
       let token = p.beginLoad()
-      let url = parseLocalFileURL(uri)
       DispatchQueue.global(qos: .userInteractive).async {
         do {
-          let f = try FXPlayer.openAudioFile(url: url)
+          let url = parseLocalFileURL(uri)
+          let f = try self.takePreloadedFile(forPath: url.path) ?? FXPlayer.openAudioFile(url: url)
           DispatchQueue.main.async {
             guard p.isLoadCurrent(token) else {
               promise.resolve(0.0)
@@ -344,6 +417,12 @@ public class WoufyFXModule: Module {
           return
         }
 
+        // Если обложка уже декодирована ранее — применяем мгновенно без повторного чтения с диска
+        if let cachedArt = self.cachedArtworkOnMain(forPath: path) {
+          self.applyNowPlayingInfo(gen: gen, title: title, artist: artist, album: album, artwork: cachedArt)
+          return
+        }
+
         // Обновляем метаданные сразу (сохраняя предыдущую обложку на время загрузки новой),
         // чтобы updateNowPlaying всегда имел актуальный словарь и не ждал диск
         let existingArt = MPNowPlayingInfoCenter.default().nowPlayingInfo?[MPMediaItemPropertyArtwork] as? MPMediaItemArtwork
@@ -354,6 +433,9 @@ public class WoufyFXModule: Module {
           let img = UIImage(contentsOfFile: fileURL.path)
           DispatchQueue.main.async {
             let art = img.map { image in MPMediaItemArtwork(boundsSize: image.size) { _ in image } }
+            if let art = art {
+              self.cacheArtworkOnMain(art, forPath: path)
+            }
             self.applyNowPlayingInfo(gen: gen, title: title, artist: artist, album: album, artwork: art)
           }
         }
@@ -554,10 +636,18 @@ public class WoufyFXModule: Module {
       self.watcherLock.unlock()
       watcher?.stop()
       self.haptics.stop()
+      self.preloadLock.lock()
+      self.preloadedFiles.removeAll()
+      self.preloadedOrder.removeAll()
+      self.preloadLock.unlock()
       if Thread.isMainThread {
+        self.artworkCache.removeAll()
+        self.artworkCacheOrder.removeAll()
         self.removeRemote()
       } else {
         DispatchQueue.main.async { [weak self] in
+          self?.artworkCache.removeAll()
+          self?.artworkCacheOrder.removeAll()
           self?.removeRemote()
         }
       }

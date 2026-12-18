@@ -196,7 +196,7 @@ export const StatsView: React.FC<Props> = React.memo(({
   const [activeTab, setActiveTab] = useState<'tracks' | 'artists'>('tracks');
 
   const PERIOD_INDEX: Record<StatsPeriod, number> = { '3days': 0, week: 1, month: 2 };
-  const [periodInnerWidth, setPeriodInnerWidth] = useState(250);
+  const [periodInnerWidth, setPeriodInnerWidth] = useState(Math.min(300, screenWidth - 40) - 6);
   const periodAnim = useRef(new Animated.Value(0)).current;
 
   const [subTabWidth, setSubTabWidth] = useState(screenWidth - 46);
@@ -308,7 +308,7 @@ export const StatsView: React.FC<Props> = React.memo(({
                   scaleTo={0.95}
                   haptic="selection"
                 >
-                  <Text style={[styles.periodBtnText, active && styles.periodBtnTextActive]}>
+                  <Text style={[styles.periodBtnText, active && styles.periodBtnTextActive]} numberOfLines={1}>
                     {p.label}
                   </Text>
                 </PressableScale>
@@ -445,7 +445,7 @@ export const StatsView: React.FC<Props> = React.memo(({
                         haptic="light"
                         style={styles.cardMargin}
                       >
-                        <Glass radius={999} style={styles.cardGlass}>
+                        <View style={styles.cardSurface}>
                           <View style={styles.trackRow}>
                             <RankBadge rank={idx + 1} />
                             <CoverArt uri={t.artworkUri} size={42} radius={21} style={styles.cover} />
@@ -455,7 +455,7 @@ export const StatsView: React.FC<Props> = React.memo(({
                             </View>
                             <Ionicons name="play-circle" size={26} color={colors.accent} style={{ marginLeft: 8 }} />
                           </View>
-                        </Glass>
+                        </View>
                       </PressableScale>
                     ))}
                   </View>
@@ -475,7 +475,7 @@ export const StatsView: React.FC<Props> = React.memo(({
                   }}
                   onActiveChange={onRowActiveChange}
                 >
-                  <Glass radius={999} style={styles.cardGlass}>
+                  <View style={styles.cardSurface}>
                     <View style={styles.trackRow}>
                       <RankBadge rank={index + 1} />
                       <CoverArt uri={liveTrack?.artworkUri ?? item.artworkUri} size={46} radius={23} style={styles.cover} />
@@ -495,7 +495,7 @@ export const StatsView: React.FC<Props> = React.memo(({
                       </View>
                       <Ionicons name="play-circle" size={26} color={colors.accent} style={{ marginLeft: 8 }} />
                     </View>
-                  </Glass>
+                  </View>
                 </SwipeableStatsRow>
               );
             }}
@@ -548,7 +548,7 @@ export const StatsView: React.FC<Props> = React.memo(({
                 }}
                 onActiveChange={onRowActiveChange}
               >
-                <Glass radius={999} style={styles.cardGlass}>
+                <View style={styles.cardSurface}>
                   <View style={styles.trackRow}>
                     <RankBadge rank={index + 1} />
                     <ArtistAvatar artist={item.artist} tracks={tracks} size={46} />
@@ -566,7 +566,7 @@ export const StatsView: React.FC<Props> = React.memo(({
                     </View>
                     <Ionicons name="chevron-forward" size={18} color={colors.text3} style={{ marginLeft: 4 }} />
                   </View>
-                </Glass>
+                </View>
               </SwipeableStatsRow>
             )}
           />
@@ -587,18 +587,22 @@ const styles = StyleSheet.create({
     alignItems: 'center',
   },
   periodGlass: {
+    width: '100%',
+    maxWidth: 300,
     height: 38,
     padding: 3,
     justifyContent: 'center',
   },
   periodInner: {
+    width: '100%',
     flexDirection: 'row',
     alignItems: 'center',
     position: 'relative',
     height: 32,
   },
   periodBtn: {
-    paddingHorizontal: 16,
+    flex: 1,
+    paddingHorizontal: 4,
     height: 32,
     alignItems: 'center',
     justifyContent: 'center',
@@ -700,10 +704,14 @@ const styles = StyleSheet.create({
   cardMargin: {
     marginBottom: 8,
   },
-  cardGlass: {
+  cardSurface: {
     paddingVertical: 10,
     paddingLeft: 12,
     paddingRight: 16,
+    backgroundColor: 'rgba(255,255,255,0.075)',
+    borderWidth: 1,
+    borderColor: colors.strokeGlass,
+    borderRadius: 999,
   },
   trackRow: {
     flexDirection: 'row',
@@ -732,6 +740,7 @@ const styles = StyleSheet.create({
 
   trackInfo: {
     flex: 1,
+    minWidth: 0,
     justifyContent: 'center',
     marginRight: 8,
   },
@@ -762,10 +771,13 @@ const styles = StyleSheet.create({
   statCol: {
     alignItems: 'flex-end',
     justifyContent: 'center',
+    maxWidth: 96,
+    flexShrink: 0,
   },
   statPlays: {
     ...type.mono,
-    fontSize: 12,
+    fontSize: 11.5,
+    maxWidth: 96,
     color: colors.accent,
     fontWeight: '700',
   },

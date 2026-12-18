@@ -4,9 +4,64 @@ import { TrackFile } from '../types';
  * Порядок очереди. Единый источник правды — движок (audioEngine): сортировка и поиск применяются ИМЕННО к очереди,
  * поэтому плеер идёт ровно по тому списку, который вы видите (раньше поиск лишь прятал строки, а играла вся библиотека).
  */
-export type SortOption = 'default' | 'recent' | 'title' | 'artist' | 'album';
+export type SortOption = 'default' | 'recent' | 'title' | 'artist';
+
+export interface TrackFilterState {
+  query?: string;
+  searchLyrics?: boolean;
+  artist: string | null;
+  album: string | null;
+  sort: SortOption;
+  /** Ортогональный флаг «По альбомам (1→N)» — свободно совмещается с «Недавно добавленные» и другими сортировками */
+  groupByAlbum: boolean;
+  onlyWithLyrics: boolean;
+  onlyWithArtwork: boolean;
+}
+
+export const DEFAULT_TRACK_FILTER: TrackFilterState = {
+  query: '',
+  searchLyrics: false,
+  artist: null,
+  album: null,
+  sort: 'default',
+  groupByAlbum: false,
+  onlyWithLyrics: false,
+  onlyWithArtwork: false,
+};
+
+export interface AlbumFacet {
+  key: string;
+  name: string;
+  artist: string;
+  artworkUri?: string;
+  count: number;
+  latestMtime: number;
+  searchKey: string;
+}
+
+export interface ArtistFacet {
+  key: string;
+  name: string;
+  artworkUri?: string;
+  count: number;
+  latestMtime: number;
+  searchKey: string;
+}
 
 export const UNKNOWN_ARTIST = 'Неизвестный исполнитель';
+
+/** Обратная совместимость: устаревшее значение `'album'` превращается в `{ sort: 'default', groupByAlbum: true }` */
+export function normalizeSortAndGroup(
+  sort?: SortOption | 'album' | string,
+  groupByAlbum?: boolean
+): { sort: SortOption; groupByAlbum: boolean } {
+  if (sort === 'album') {
+    return { sort: 'default', groupByAlbum: groupByAlbum ?? true };
+  }
+  const normalized: SortOption =
+    sort === 'recent' || sort === 'title' || sort === 'artist' || sort === 'default' ? sort : 'default';
+  return { sort: normalized, groupByAlbum: Boolean(groupByAlbum) };
+}
 
 // «натуральное» сравнение: 2 < 10, регистр и ё/е не важны, кириллица и латиница сортируются каждая по алфавиту
 let collator: Intl.Collator | null = null;
@@ -38,37 +93,239 @@ function trackNo(t: TrackFile): number {
   return m ? parseInt(m[1], 10) : Number.MAX_SAFE_INTEGER;
 }
 
+function compareAlbumTrackOrder(a: TrackFile, b: TrackFile): number {
+  const da = a.discNumber ?? 1;
+  const db = b.discNumber ?? 1;
+  if (da !== db) return da - db;
+  const na = trackNo(a);
+  const nb = trackNo(b);
+  if (na !== nb) return na - nb;
+  return cmp(a.title, b.title);
+}
+
 export function applySort(list: TrackFile[], mode: SortOption): TrackFile[] {
   if (mode === 'default') return list;
   const copy = [...list];
   if (mode === 'recent') {
     return copy.sort((a, b) => (b.mtime ?? 0) - (a.mtime ?? 0) || cmp(a.title, b.title));
   }
-  if (mode === 'title') return copy.sort((a, b) => cmp(a.title, b.title) || cmp(a.artist, b.artist));
-  if (mode === 'artist') {
+  if (mode === 'title') {
+    return copy.sort((a, b) => cmp(a.title, b.title) || cmp(a.artist, b.artist));
+  }
+  // artist
+  return copy.sort((a, b) => {
+    const ua = a.artist === UNKNOWN_ARTIST ? 1 : 0;
+    const ub = b.artist === UNKNOWN_ARTIST ? 1 : 0;
+    if (ua !== ub) return ua - ub; // «неизвестные» — в конец
+    return cmp(a.artist, b.artist) || cmp(a.album || '', b.album || '') || trackNo(a) - trackNo(b) || cmp(a.title, b.title);
+  });
+}
+
+interface AlbumBucket {
+  key: string;
+  albumName: string;
+  isSingle: boolean;
+  maxMtime: number;
+  primaryArtist: string;
+  tracks: TrackFile[];
+}
+
+export function applySortAndGroup(
+  list: TrackFile[],
+  sort: SortOption,
+  groupByAlbum: boolean,
+  filterAlbum?: string | null
+): TrackFile[] {
+  if (list.length <= 1) return list;
+
+  if (filterAlbum) {
+    const copy = [...list];
+    if (sort === 'default' || groupByAlbum) {
+      return copy.sort(compareAlbumTrackOrder);
+    }
+    if (sort === 'recent') {
+      return copy.sort((a, b) => (b.mtime ?? 0) - (a.mtime ?? 0) || cmp(a.title, b.title));
+    }
+    if (sort === 'title') {
+      return copy.sort((a, b) => cmp(a.title, b.title) || cmp(a.artist, b.artist));
+    }
     return copy.sort((a, b) => {
       const ua = a.artist === UNKNOWN_ARTIST ? 1 : 0;
       const ub = b.artist === UNKNOWN_ARTIST ? 1 : 0;
-      if (ua !== ub) return ua - ub; // «неизвестные» — в конец
-      return cmp(a.artist, b.artist) || cmp(a.album || '', b.album || '') || trackNo(a) - trackNo(b) || cmp(a.title, b.title);
+      if (ua !== ub) return ua - ub;
+      return cmp(a.artist, b.artist) || trackNo(a) - trackNo(b) || cmp(a.title, b.title);
     });
   }
-  // album: альбом → артист → диск → номер трека → название
-  return copy.sort((a, b) => {
-    const albA = a.album && a.album !== 'Сингл' ? a.album : 'Сингл';
-    const albB = b.album && b.album !== 'Сингл' ? b.album : 'Сингл';
-    const c = cmp(albA, albB);
-    if (c !== 0) return c;
-    const artC = cmp(a.artist, b.artist);
-    if (artC !== 0) return artC;
-    const da = a.discNumber ?? 1;
-    const db = b.discNumber ?? 1;
-    if (da !== db) return da - db; // диски по порядку
-    const na = trackNo(a);
-    const nb = trackNo(b);
-    if (na !== nb) return na - nb; // от 1-го трека до последнего
-    return cmp(a.title, b.title);
-  });
+
+  if (groupByAlbum) {
+    const bucketMap = new Map<string, AlbumBucket>();
+    for (const t of list) {
+      const alb = t.album?.trim();
+      const isSingle = !alb || alb === 'Сингл';
+      const key = isSingle
+        ? sort === 'recent'
+          ? `single:${t.id}`
+          : 'single:__all__'
+        : `album:${alb.toLowerCase()}`;
+      let bucket = bucketMap.get(key);
+      const mtime = t.mtime ?? 0;
+      if (!bucket) {
+        bucket = {
+          key,
+          albumName: isSingle ? 'Сингл' : alb,
+          isSingle,
+          maxMtime: mtime,
+          primaryArtist: t.artist && t.artist !== UNKNOWN_ARTIST ? t.artist : UNKNOWN_ARTIST,
+          tracks: [t],
+        };
+        bucketMap.set(key, bucket);
+      } else {
+        bucket.tracks.push(t);
+        if (mtime > bucket.maxMtime) bucket.maxMtime = mtime;
+        if (bucket.primaryArtist === UNKNOWN_ARTIST && t.artist && t.artist !== UNKNOWN_ARTIST) {
+          bucket.primaryArtist = t.artist;
+        }
+      }
+    }
+
+    const buckets = Array.from(bucketMap.values());
+    if (sort === 'recent') {
+      buckets.sort((a, b) => b.maxMtime - a.maxMtime || cmp(a.albumName, b.albumName));
+      for (const b of buckets) {
+        if (b.tracks.length > 1) b.tracks.sort(compareAlbumTrackOrder);
+      }
+    } else if (sort === 'artist') {
+      buckets.sort((a, b) => {
+        const ua = a.primaryArtist === UNKNOWN_ARTIST ? 1 : 0;
+        const ub = b.primaryArtist === UNKNOWN_ARTIST ? 1 : 0;
+        if (ua !== ub) return ua - ub;
+        const artC = cmp(a.primaryArtist, b.primaryArtist);
+        if (artC !== 0) return artC;
+        if (a.isSingle !== b.isSingle) return a.isSingle ? 1 : -1;
+        return cmp(a.albumName, b.albumName);
+      });
+      for (const b of buckets) {
+        if (b.tracks.length > 1) b.tracks.sort(compareAlbumTrackOrder);
+      }
+    } else if (sort === 'title') {
+      buckets.sort((a, b) => {
+        if (a.isSingle !== b.isSingle) return a.isSingle ? 1 : -1;
+        return cmp(a.albumName, b.albumName);
+      });
+      for (const b of buckets) {
+        if (b.tracks.length > 1) b.tracks.sort((x, y) => cmp(x.title, y.title) || cmp(x.artist, y.artist));
+      }
+    } else {
+      // default: альбомы А–Я, синглы в конец, внутри 1→N
+      buckets.sort((a, b) => {
+        if (a.isSingle !== b.isSingle) return a.isSingle ? 1 : -1;
+        return cmp(a.albumName, b.albumName);
+      });
+      for (const b of buckets) {
+        if (b.tracks.length > 1) b.tracks.sort(compareAlbumTrackOrder);
+      }
+    }
+
+    const out: TrackFile[] = [];
+    for (const b of buckets) {
+      for (const t of b.tracks) out.push(t);
+    }
+    return out;
+  }
+
+  return applySort(list, sort);
+}
+
+export function applyTrackFilterAndSort(tracks: TrackFile[], f: TrackFilterState): TrackFile[] {
+  let list = tracks;
+  const q = normQuery(f.query ?? '');
+  if (q) {
+    list = list.filter((t) => matchesQuery(t, q, Boolean(f.searchLyrics)));
+  }
+  if (f.artist) {
+    const targetKey = canonicalArtistKey(f.artist);
+    list = list.filter((t) => splitArtists(t.artist).some((a) => canonicalArtistKey(a) === targetKey));
+  }
+  if (f.album) {
+    const targetAlbum = f.album.trim().toLowerCase();
+    list = list.filter((t) => (t.album || '').trim().toLowerCase() === targetAlbum);
+  }
+  if (f.onlyWithLyrics) {
+    list = list.filter((t) => Boolean(t.lyrics?.trim() || t.syncedLyrics?.length));
+  }
+  if (f.onlyWithArtwork) {
+    list = list.filter((t) => Boolean(t.artworkUri));
+  }
+  return applySortAndGroup(list, f.sort, f.groupByAlbum, f.album);
+}
+
+const isMixedCase = (s: string) => s !== s.toUpperCase() && s !== s.toLowerCase();
+
+/** Предвычисляет фасеты альбомов и артистов за один проход по библиотеке */
+export function buildLibraryFacets(tracks: TrackFile[]): { albums: AlbumFacet[]; artists: ArtistFacet[] } {
+  const albumMap = new Map<string, AlbumFacet>();
+  const artistMap = new Map<string, ArtistFacet>();
+
+  for (const t of tracks) {
+    const mtime = t.mtime ?? 0;
+    const alb = t.album?.trim();
+    if (alb && alb !== 'Сингл') {
+      const key = alb.toLowerCase();
+      const cur = albumMap.get(key);
+      if (!cur) {
+        const artist = t.artist && t.artist !== UNKNOWN_ARTIST ? t.artist : '';
+        albumMap.set(key, {
+          key,
+          name: alb,
+          artist,
+          artworkUri: t.artworkUri || undefined,
+          count: 1,
+          latestMtime: mtime,
+          searchKey: `${alb} ${artist}`.toLowerCase(),
+        });
+      } else {
+        cur.count += 1;
+        if (mtime > cur.latestMtime) cur.latestMtime = mtime;
+        if (!cur.artworkUri && t.artworkUri) cur.artworkUri = t.artworkUri;
+        if (!cur.artist && t.artist && t.artist !== UNKNOWN_ARTIST) {
+          cur.artist = t.artist;
+          cur.searchKey = `${cur.name} ${cur.artist}`.toLowerCase();
+        }
+        if (isMixedCase(alb) && !isMixedCase(cur.name)) {
+          cur.name = alb;
+        }
+      }
+    }
+
+    for (const a of splitArtists(t.artist)) {
+      if (!a || a === UNKNOWN_ARTIST) continue;
+      const key = canonicalArtistKey(a);
+      if (!key) continue;
+      const cur = artistMap.get(key);
+      if (!cur) {
+        artistMap.set(key, {
+          key,
+          name: a,
+          artworkUri: t.artworkUri || undefined,
+          count: 1,
+          latestMtime: mtime,
+          searchKey: a.toLowerCase(),
+        });
+      } else {
+        cur.count += 1;
+        if (mtime > cur.latestMtime) cur.latestMtime = mtime;
+        if (!cur.artworkUri && t.artworkUri) cur.artworkUri = t.artworkUri;
+        if (isMixedCase(a) && !isMixedCase(cur.name)) {
+          cur.name = a;
+          cur.searchKey = a.toLowerCase();
+        }
+      }
+    }
+  }
+
+  const albums = Array.from(albumMap.values()).sort((a, b) => cmp(a.name, b.name));
+  const artists = Array.from(artistMap.values()).sort((a, b) => b.count - a.count || cmp(a.name, b.name));
+  return { albums, artists };
 }
 
 /** Нормализованный запрос поиска (пустая строка — фильтра нет) */

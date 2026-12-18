@@ -16,6 +16,14 @@
       "tintColor": "1ED760",
       "versions": [
         {
+          "version": "1.6.0",
+          "date": "2026-12-18",
+          "downloadURL": "https://github.com/woutype/WouFY.no/releases/download/v1.6.0/woufy.ipa",
+          "apkDownloadURL": "https://github.com/woutype/WouFY.no/releases/download/v1.6.0/woufy.apk",
+          "localizedDescription": "Мгновенная единая панель фильтров с вертикальным поиском по альбомам и артистам (0 мс открытия, без лагов); совмещение «Недавно добавленные» + «По альбомам (1→N)» и в «Треках», и в «Очереди»; свайп прошедших треков («Ранее в очереди») обратно в очередь «Следующим»; исправлена обрезка окна BPM и всех модалок в PressableScale + переполнения на 375px; мгновенное переключение «Далее» (предзагрузка следующего трека, фикс AVAudioEngine и снятие блокировки JS/LyricsView); переработанный мэшап — трек A чисто уходит за 1 полный такт (4 бита) до дропа/вокала второго трека без наложения голосов даже при большой длительности.",
+          "size": 12620000
+        },
+        {
           "version": "1.5.0",
           "date": "2026-12-18",
           "downloadURL": "https://github.com/woutype/WouFY.no/releases/download/v1.5.0/woufy.ipa",

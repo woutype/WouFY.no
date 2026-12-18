@@ -17,6 +17,10 @@ export interface BeatGridRecord {
   firstBeatSec?: number;
   /** Время начала дропа / первого вокала трека (для точного «бам»-перехода в мэшапе), сек */
   dropSec?: number;
+  /** Точное время начала вокала (из синхро-текста или акустического детектора центральной вокальной полосы), сек */
+  vocalStartSec?: number;
+  /** true — vocalStartSec получен из синхронизированного текста (приоритетный источник) */
+  vocalFromLyrics?: boolean;
 }
 
 export interface BpmRecord {

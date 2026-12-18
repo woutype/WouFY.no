@@ -162,12 +162,13 @@ export const SheetPanel: React.FC<Props> = React.memo(({
   );
 
   const childrenArray = React.Children.toArray(children);
+  const compactTabs = screenWidth < 390;
 
   return (
     <View style={{ flex: 1, paddingTop: topInset }}>
       <View style={styles.header} {...panGesture.panHandlers}>
         <View style={styles.grabber} />
-        <View style={styles.tabs}>
+        <View style={[styles.tabs, { gap: compactTabs ? 10 : 13 }]}>
           {MODES.map((m) => {
             const on = m === mode;
             return (
@@ -182,7 +183,10 @@ export const SheetPanel: React.FC<Props> = React.memo(({
                 }}
               >
                 <View style={styles.tab}>
-                  <Text style={[styles.tabText, !on && { color: colors.text3 }]}>
+                  <Text
+                    numberOfLines={1}
+                    style={[styles.tabText, { fontSize: compactTabs ? 18 : 20 }, !on && { color: colors.text3 }]}
+                  >
                     {TAB_LABELS[m]}
                   </Text>
                 </View>

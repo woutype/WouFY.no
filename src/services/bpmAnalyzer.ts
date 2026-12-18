@@ -125,6 +125,8 @@ export function windowPercussiveness(onset: Float32Array): number {
   return Math.min(3.0, Math.max(0.2, (sum / n) * Math.min(2.5, density)));
 }
 
+const yieldTick = () => new Promise<void>((r) => setTimeout(r, 0));
+
 /* ───────────── Оценка BPM (автокорреляция + гармоники + проверка октав) ───────────── */
 
 function computeAutocorr(onset: Float32Array, dt: number): { ac: Float32Array; maxLag: number } {
@@ -145,6 +147,39 @@ function computeAutocorr(onset: Float32Array, dt: number): { ac: Float32Array; m
   const maxLag = Math.min(n - 2, Math.ceil((60 / 55) / dt) * 6 + 2);
   const ac = new Float32Array(maxLag + 1);
   for (let lag = 1; lag <= maxLag; lag++) {
+    let s = 0;
+    const len = n - lag;
+    for (let i = lag; i < n; i++) s += centered[i] * centered[i - lag];
+    ac[lag] = s / (len * norm);
+  }
+  return { ac, maxLag };
+}
+
+async function computeAutocorrAsync(
+  onset: Float32Array,
+  dt: number,
+  isCancelled?: () => boolean
+): Promise<{ ac: Float32Array; maxLag: number } | null> {
+  const n = onset.length;
+  const centered = new Float32Array(n);
+  let mean = 0;
+  for (let i = 0; i < n; i++) mean += onset[i];
+  mean /= n;
+  let varSum = 0;
+  for (let i = 0; i < n; i++) {
+    const v = onset[i] - mean;
+    centered[i] = v;
+    varSum += v * v;
+  }
+  const norm = varSum / n || 1;
+
+  const maxLag = Math.min(n - 2, Math.ceil((60 / 55) / dt) * 6 + 2);
+  const ac = new Float32Array(maxLag + 1);
+  for (let lag = 1; lag <= maxLag; lag++) {
+    if (lag % 128 === 0) {
+      await yieldTick();
+      if (isCancelled?.()) return null;
+    }
     let s = 0;
     const len = n - lag;
     for (let i = lag; i < n; i++) s += centered[i] * centered[i - lag];
@@ -241,6 +276,91 @@ export function estimateBpmMulti(windows: OnsetWindow[]): BpmEstimate | null {
   return { bpm: Math.round(refined * 100) / 100, confidence: avg > 0 ? bestScore / avg : 0 };
 }
 
+/**
+ * Асинхронный вариант estimateBpmMulti с регулярным yield в цикл событий
+ * (между окнами и каждые 24 шага BPM), чтобы фоновый DSP не блокировал UI и нажатия Next/Prev.
+ */
+export async function estimateBpmMultiAsync(
+  windows: OnsetWindow[],
+  isCancelled?: () => boolean
+): Promise<BpmEstimate | null> {
+  const prepared: { ac: Float32Array; maxLag: number; dt: number; w: number }[] = [];
+  for (const win of windows) {
+    if (isCancelled?.()) return null;
+    if (win.onset.length < Math.ceil(6 / win.dt)) continue;
+    const acRes = await computeAutocorrAsync(win.onset, win.dt, isCancelled);
+    if (!acRes || isCancelled?.()) return null;
+    const w = win.weight ?? windowPercussiveness(win.onset);
+    prepared.push({ ac: acRes.ac, maxLag: acRes.maxLag, dt: win.dt, w });
+    await yieldTick();
+  }
+  if (prepared.length === 0 || isCancelled?.()) return null;
+
+  const totalW = prepared.reduce((acc, p) => acc + p.w, 0) || 1;
+
+  const rawComb = (bpm: number): number => {
+    let acc = 0;
+    for (const p of prepared) {
+      const lag = 60 / bpm / p.dt;
+      let s = 0;
+      let wSum = 0;
+      for (let k = 1; k <= 6; k++) {
+        const lk = lag * k;
+        if (lk + 1 > p.maxLag) break;
+        const wk = 1 / Math.sqrt(k);
+        s += acInterp(p.ac, p.maxLag, lk) * wk;
+        wSum += wk;
+      }
+      if (wSum > 0) acc += (s / wSum) * p.w;
+    }
+    return acc / totalW;
+  };
+
+  const scored = (bpm: number): number => rawComb(bpm) * (0.58 + 0.42 * tempoPrior(bpm));
+
+  let bestBpm = 0;
+  let bestScore = -Infinity;
+  let scoreSum = 0;
+  let scoreCount = 0;
+  const step = 0.25;
+  let bpmSteps = 0;
+
+  for (let bpm = 60; bpm <= 200; bpm += step) {
+    if (++bpmSteps % 24 === 0) {
+      await yieldTick();
+      if (isCancelled?.()) return null;
+    }
+    const sc = scored(bpm);
+    scoreSum += Math.max(0, sc);
+    scoreCount++;
+    if (sc > bestScore) {
+      bestScore = sc;
+      bestBpm = bpm;
+    }
+  }
+  if (bestScore <= 0 || bestBpm === 0) return null;
+
+  const octaveCandidates = [bestBpm, bestBpm / 2, bestBpm * 2, (bestBpm * 2) / 3, (bestBpm * 3) / 2].filter(
+    (b) => b >= 65 && b <= 195
+  );
+  for (const cand of octaveCandidates) {
+    const sc = scored(cand);
+    if (sc > bestScore * 1.03) {
+      bestScore = sc;
+      bestBpm = cand;
+    }
+  }
+
+  const y0 = scored(bestBpm - step);
+  const y1 = bestScore;
+  const y2 = scored(bestBpm + step);
+  const denom = y0 - 2 * y1 + y2;
+  const refined = denom < -1e-9 ? bestBpm + (step * (y0 - y2)) / (2 * denom) : bestBpm;
+
+  const avg = scoreSum / Math.max(1, scoreCount);
+  return { bpm: Math.round(refined * 100) / 100, confidence: avg > 0 ? bestScore / avg : 0 };
+}
+
 /* ───────────── Сетка битов (BPM + фаза) ───────────── */
 
 export interface GridFit {
@@ -294,6 +414,64 @@ export function fitBeatGrid(onset: Float32Array, dt: number, lo: number, hi: num
   if (!best) return null;
 
   // Параболическое суб-хоповое уточнение фазы вокруг лучшего пика (~0.5 мс точность)
+  const period = 60 / best.bpm / dt;
+  const bestPh = best.offset / dt;
+  const s0 = evalPhase(period, (bestPh - phStep + period) % period);
+  const s1 = best.score;
+  const s2 = evalPhase(period, (bestPh + phStep) % period);
+  const denom = s0 - 2 * s1 + s2;
+  if (denom < -1e-9) {
+    const delta = (phStep * (s0 - s2)) / (2 * denom);
+    const refinedPh = ((bestPh + delta) % period + period) % period;
+    best.offset = refinedPh * dt;
+  }
+  return best;
+}
+
+/**
+ * Асинхронный вариант fitBeatGrid с yield каждые 24 шага BPM (не фризит JS-поток во время фона).
+ */
+export async function fitBeatGridAsync(
+  onset: Float32Array,
+  dt: number,
+  lo: number,
+  hi: number,
+  step: number,
+  isCancelled?: () => boolean
+): Promise<GridFit | null> {
+  const n = onset.length;
+  if (n < 200) return null;
+  const sm = smoothOnset(onset);
+
+  const evalPhase = (period: number, ph: number): number => {
+    let s = 0;
+    let cnt = 0;
+    for (let t = ph; t < n - 1; t += period) {
+      const i = Math.floor(t);
+      const f = t - i;
+      s += sm[i] * (1 - f) + sm[i + 1] * f;
+      cnt++;
+    }
+    return cnt >= 6 ? s / cnt : -Infinity;
+  };
+
+  let best: GridFit | null = null;
+  const phStep = 0.25;
+  let bpmSteps = 0;
+  for (let bpm = lo; bpm <= hi + 1e-9; bpm += step) {
+    if (++bpmSteps % 24 === 0) {
+      await yieldTick();
+      if (isCancelled?.()) return null;
+    }
+    const period = 60 / bpm / dt;
+    if (period < 8) continue;
+    for (let ph = 0; ph < period; ph += phStep) {
+      const score = evalPhase(period, ph);
+      if (!best || score > best.score) best = { bpm, offset: ph * dt, score };
+    }
+  }
+  if (!best) return null;
+
   const period = 60 / best.bpm / dt;
   const bestPh = best.offset / dt;
   const s0 = evalPhase(period, (bestPh - phStep + period) % period);
@@ -442,7 +620,8 @@ export function alignPhaseToKick(
 /**
  * По начальному окну трека определяет:
  *  • firstBeatSec — первый бит по сетке, где реально вступают ударные (пропуск тишины/пустого интро);
- *  • dropSec — момент резкого вступления дропа/основной партии после вступления.
+ *  • dropSec — момент резкого вступления дропа/основной партии после вступления;
+ *  • vocalStartSec — акустическое начало центрального вокала (устойчивый рост midVoc 300 Гц – 3.4 кГц после старта бита).
  */
 export function detectIntroAndDrop(
   introEnergies: number[],
@@ -450,13 +629,16 @@ export function detectIntroAndDrop(
   dt: number,
   c: number,
   bpm: number,
-  phase: number
-): { firstBeatSec?: number; dropSec?: number } {
+  phase: number,
+  introMidVoc?: number[]
+): { firstBeatSec?: number; dropSec?: number; vocalStartSec?: number } {
   const n = introOnset.length;
   if (n < 64 || !Number.isFinite(bpm) || bpm < 40) return {};
 
   const period = 60 / bpm;
-  const beats: { t: number; onset: number; energy: number }[] = [];
+  const beatHops = Math.max(4, Math.round(period / dt));
+  const hasMidVoc = Array.isArray(introMidVoc) && introMidVoc.length >= n;
+  const beats: { t: number; onset: number; energy: number; voc: number; vocRatio: number }[] = [];
   const k0 = Math.ceil((c - phase) / period);
   const tEnd = c + (n - 1) * dt;
 
@@ -473,7 +655,25 @@ export function detectIntroAndDrop(
     let eSum = 0;
     for (let j = eLo; j < eHi; j++) eSum += introEnergies[j];
     const eAvg = eHi > eLo ? eSum / (eHi - eLo) : 0;
-    beats.push({ t, onset: oVal, energy: eAvg });
+
+    let vocAvg = 0;
+    let vocRatio = 0;
+    if (hasMidVoc) {
+      const vLo = Math.max(0, idx);
+      const vHi = Math.min(introMidVoc!.length, idx + beatHops);
+      let vSum = 0;
+      let fSum = 0;
+      for (let j = vLo; j < vHi; j++) {
+        vSum += introMidVoc![j];
+        fSum += introEnergies[j] ?? 0;
+      }
+      const cnt = vHi - vLo;
+      if (cnt > 0) {
+        vocAvg = vSum / cnt;
+        vocRatio = vSum / Math.max(fSum, 1e-9);
+      }
+    }
+    beats.push({ t, onset: oVal, energy: eAvg, voc: vocAvg, vocRatio });
   }
   if (beats.length < 8) return {};
 
@@ -495,11 +695,11 @@ export function detectIntroAndDrop(
     }
   }
 
-  // Поиск дропа: наибольший устойчивый скачок средней энергии (4 бита после vs 4 бита до) в пределах 4..32 сек
+  // Поиск дропа: наибольший устойчивый скачок средней энергии (4 бита после vs 4 бита до) в пределах 4..44 сек
   let bestDropSec: number | undefined;
   let bestRatio = 1.45;
   for (let i = 4; i <= beats.length - 4; i++) {
-    if (beats[i].t < 4 || beats[i].t > 32) continue;
+    if (beats[i].t < 4 || beats[i].t > 44) continue;
     let before = 0;
     let after = 0;
     for (let k = 1; k <= 4; k++) before += beats[i - k].energy;
@@ -514,9 +714,56 @@ export function detectIntroAndDrop(
     }
   }
 
+  // Акустический детектор начала вокала: устойчивый рост центральной вокальной полосы (300 Гц – 3.4 кГц) после старта бита
+  let vocalStartSec: number | undefined;
+  if (hasMidVoc) {
+    const sortedV = beats.map((b) => b.voc).sort((a, b) => a - b);
+    const refVoc = sortedV[Math.floor(sortedV.length * 0.75)] || 0;
+    const floorVoc = sortedV[Math.floor(sortedV.length * 0.2)] || 0;
+    if (refVoc > 1e-6) {
+      const minT = Math.max(1.0, firstBeatSec ?? 0);
+      for (let i = 0; i <= beats.length - 4; i++) {
+        if (beats[i].t < minT || beats[i].t > 46) continue;
+        if (beats[i].voc < refVoc * 0.30) continue;
+        let afterVoc = 0;
+        let afterRatio = 0;
+        let sustained = 0;
+        for (let k = 0; k < 4; k++) {
+          const b = beats[i + k];
+          afterVoc += b.voc;
+          afterRatio += b.vocRatio;
+          if (b.voc >= refVoc * 0.30) sustained++;
+        }
+        afterVoc /= 4;
+        afterRatio /= 4;
+        if (afterVoc < refVoc * 0.45 || sustained < 3) continue;
+
+        if (i >= 2) {
+          const prevLo = Math.max(0, i - 4);
+          let beforeVoc = 0;
+          for (let k = prevLo; k < i; k++) beforeVoc += beats[k].voc;
+          beforeVoc /= i - prevLo;
+          const isRise = afterVoc >= Math.max(beforeVoc * 1.45, floorVoc * 1.8);
+          const isImmediateVocal =
+            beats[i].t <= (firstBeatSec ?? 0) + 2 * period &&
+            afterVoc >= refVoc * 0.65 &&
+            afterRatio >= 0.22;
+          if (isRise || isImmediateVocal) {
+            vocalStartSec = beats[i].t;
+            break;
+          }
+        } else if (afterVoc >= refVoc * 0.65 && afterRatio >= 0.22) {
+          vocalStartSec = beats[i].t;
+          break;
+        }
+      }
+    }
+  }
+
   return {
     firstBeatSec: firstBeatSec !== undefined ? round3(firstBeatSec) : undefined,
     dropSec: bestDropSec !== undefined ? round3(bestDropSec) : undefined,
+    vocalStartSec: vocalStartSec !== undefined ? round3(vocalStartSec) : undefined,
   };
 }
 

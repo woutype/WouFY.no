@@ -82,12 +82,13 @@ export const PlayerControls: React.FC<Props> = ({
   };
 
   const nextRepeat = state.repeat === 'off' ? 'all' : state.repeat === 'all' ? 'one' : 'off';
+  const hasAlbum = Boolean(track?.album && track.album !== 'Сингл');
 
   return (
     <View style={styles.wrap}>
       {/* Название и исполнитель */}
       <View style={styles.infoRow}>
-        <View style={{ flex: 1 }}>
+        <View style={{ flex: 1, minWidth: 0 }}>
           <Text style={styles.title} numberOfLines={1}>
             {track?.title ?? 'Нет треков'}
           </Text>
@@ -96,23 +97,23 @@ export const PlayerControls: React.FC<Props> = ({
               haptic="light"
               scaleTo={0.97}
               onPress={() => track?.artist && onArtistPress(track.artist)}
-              style={styles.metaBtn}
+              style={hasAlbum ? styles.metaArtistWithAlbum : styles.metaBtn}
             >
               <Text style={styles.artist} numberOfLines={1}>
                 {track?.artist ?? 'Положите музыку в папку Music'}
               </Text>
             </PressableScale>
-            {track?.album && track.album !== 'Сингл' ? (
+            {hasAlbum ? (
               <>
                 <View style={styles.metaDot} />
                 <PressableScale
                   haptic="light"
                   scaleTo={0.97}
-                  onPress={() => onAlbumPress?.(track.album!)}
+                  onPress={() => onAlbumPress?.(track!.album!)}
                   style={styles.metaBtn}
                 >
                   <Text style={styles.album} numberOfLines={1}>
-                    {track.album}
+                    {track!.album}
                   </Text>
                 </PressableScale>
               </>
@@ -202,7 +203,8 @@ const styles = StyleSheet.create({
   editChip: { width: 28, height: 28, alignItems: 'center', justifyContent: 'center' },
   title: { ...type.largeTitle, fontSize: 28, color: colors.text },
   metaRow: { flexDirection: 'row', alignItems: 'center', marginTop: 2, gap: 7, overflow: 'hidden' },
-  metaBtn: { flexShrink: 1 },
+  metaBtn: { flexShrink: 1, minWidth: 0 },
+  metaArtistWithAlbum: { flexShrink: 0, maxWidth: '58%', minWidth: 0 },
   artist: { ...type.headline, color: colors.text2 },
   metaDot: { width: 5, height: 5, borderRadius: 2.5, backgroundColor: colors.text2, opacity: 0.9, flexShrink: 0 },
   album: { ...type.headline, color: colors.text2, opacity: 0.88 },

@@ -4,7 +4,6 @@ import {
   Animated,
   FlatList,
   KeyboardAvoidingView,
-  LayoutAnimation,
   Modal,
   PanResponder,
   Platform,
@@ -20,7 +19,7 @@ import { Ionicons } from '@expo/vector-icons';
 import * as Haptics from 'expo-haptics';
 import { TrackFile } from '../types';
 import { colors, type } from '../theme';
-import { CoverArt, Glass, PressableScale } from './ui';
+import { CoverArt, PressableScale } from './ui';
 import { parseLrc } from '../services/lyrics';
 
 interface Props {
@@ -96,12 +95,12 @@ function findLyricMatches(tracks: TrackFile[], query: string): LyricsMatch[] {
 }
 
 function HighlightedSnippet({ text, query }: { text: string; query: string }) {
-  if (!query) return <Text style={styles.snippetText}>{text}</Text>;
+  if (!query) return <Text style={styles.snippetText} numberOfLines={2}>{text}</Text>;
 
   const lower = text.toLowerCase();
   const q = query.toLowerCase();
   const idx = lower.indexOf(q);
-  if (idx < 0) return <Text style={styles.snippetText}>{text}</Text>;
+  if (idx < 0) return <Text style={styles.snippetText} numberOfLines={2}>{text}</Text>;
 
   const before = text.slice(0, idx);
   const match = text.slice(idx, idx + q.length);
@@ -120,23 +119,59 @@ export const LyricsSearchModal: React.FC<Props> = React.memo(({ visible, tracks,
   const { height: winH } = useWindowDimensions();
   const sheetHRef = useRef(winH);
   sheetHRef.current = winH;
+  const [render, setRender] = useState(visible);
   const [query, setQuery] = useState('');
   const [searching, setSearching] = useState(false);
   const searchTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const [debouncedQuery, setDebouncedQuery] = useState('');
   const panY = useRef(new Animated.Value(winH)).current;
+  const fade = useRef(new Animated.Value(visible ? 1 : 0)).current;
+  const closingRef = useRef(false);
 
   useEffect(() => {
     if (visible) {
+      closingRef.current = false;
+      setRender(true);
+      panY.stopAnimation();
+      fade.stopAnimation();
       panY.setValue(sheetHRef.current);
-      Animated.spring(panY, {
-        toValue: 0,
-        damping: 24,
-        stiffness: 220,
-        useNativeDriver: true,
-      }).start();
+      fade.setValue(0);
+      Animated.parallel([
+        Animated.spring(panY, {
+          toValue: 0,
+          damping: 24,
+          stiffness: 220,
+          useNativeDriver: true,
+        }),
+        Animated.timing(fade, {
+          toValue: 1,
+          duration: 200,
+          useNativeDriver: true,
+        }),
+      ]).start();
+    } else if (render) {
+      if (closingRef.current) {
+        closingRef.current = false;
+        setRender(false);
+        return;
+      }
+      Animated.parallel([
+        Animated.timing(panY, {
+          toValue: sheetHRef.current,
+          duration: 180,
+          useNativeDriver: true,
+        }),
+        Animated.timing(fade, {
+          toValue: 0,
+          duration: 170,
+          useNativeDriver: true,
+        }),
+      ]).start(({ finished }) => {
+        if (finished) setRender(false);
+      });
     }
-  }, [visible, panY]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [visible, panY, fade]);
 
   useEffect(() => {
     return () => {
@@ -145,15 +180,26 @@ export const LyricsSearchModal: React.FC<Props> = React.memo(({ visible, tracks,
   }, []);
 
   const handleClose = () => {
+    if (closingRef.current) return;
+    closingRef.current = true;
     if (searchTimer.current) {
       clearTimeout(searchTimer.current);
       searchTimer.current = null;
     }
-    Animated.timing(panY, {
-      toValue: sheetHRef.current,
-      duration: 180,
-      useNativeDriver: true,
-    }).start(() => {
+    Animated.parallel([
+      Animated.timing(panY, {
+        toValue: sheetHRef.current,
+        duration: 180,
+        useNativeDriver: true,
+      }),
+      Animated.timing(fade, {
+        toValue: 0,
+        duration: 170,
+        useNativeDriver: true,
+      }),
+    ]).start(({ finished }) => {
+      if (!finished) return;
+      setRender(false);
       onClose();
       setQuery('');
       setDebouncedQuery('');
@@ -167,7 +213,6 @@ export const LyricsSearchModal: React.FC<Props> = React.memo(({ visible, tracks,
     setSearching(true);
     if (searchTimer.current) clearTimeout(searchTimer.current);
     searchTimer.current = setTimeout(() => {
-      LayoutAnimation.configureNext(LayoutAnimation.Presets.easeInEaseOut);
       setDebouncedQuery(text);
       setSearching(false);
     }, 180);
@@ -182,27 +227,38 @@ export const LyricsSearchModal: React.FC<Props> = React.memo(({ visible, tracks,
     PanResponder.create({
       onMoveShouldSetPanResponder: (_, g) => g.dy > 10 && Math.abs(g.dy) > Math.abs(g.dx),
       onPanResponderMove: (_, g) => {
-        if (g.dy > 0) panY.setValue(g.dy);
+        if (g.dy > 0) {
+          panY.setValue(g.dy);
+          fade.setValue(Math.max(0, 1 - g.dy / Math.max(1, sheetHRef.current * 0.7)));
+        }
       },
       onPanResponderRelease: (_, g) => {
         if (g.dy > 120 || g.vy > 0.6) {
           handleCloseRef.current();
         } else {
-          Animated.spring(panY, { toValue: 0, useNativeDriver: true, damping: 20 }).start();
+          Animated.parallel([
+            Animated.spring(panY, { toValue: 0, useNativeDriver: true, damping: 20 }),
+            Animated.timing(fade, { toValue: 1, duration: 150, useNativeDriver: true }),
+          ]).start();
         }
       },
       onPanResponderTerminate: () => {
-        Animated.spring(panY, { toValue: 0, useNativeDriver: true, damping: 20 }).start();
+        Animated.parallel([
+          Animated.spring(panY, { toValue: 0, useNativeDriver: true, damping: 20 }),
+          Animated.timing(fade, { toValue: 1, duration: 150, useNativeDriver: true }),
+        ]).start();
       },
     })
   ).current;
 
-  if (!visible) return null;
+  if (!render) return null;
 
   return (
-    <Modal visible={visible} transparent animationType="fade" onRequestClose={handleClose}>
+    <Modal visible transparent animationType="none" statusBarTranslucent onRequestClose={handleClose}>
       <KeyboardAvoidingView style={styles.backdrop} behavior={Platform.OS === 'ios' ? 'padding' : undefined}>
-        <Pressable style={StyleSheet.absoluteFill} onPress={handleClose} />
+        <Animated.View style={[StyleSheet.absoluteFill, styles.backdropDim, { opacity: fade }]}>
+          <Pressable style={StyleSheet.absoluteFill} onPress={handleClose} />
+        </Animated.View>
         <Animated.View style={[styles.sheet, { transform: [{ translateY: panY }] }]}>
           {Platform.OS === 'ios' ? (
             <BlurView intensity={65} tint="dark" style={StyleSheet.absoluteFill} />
@@ -281,7 +337,7 @@ export const LyricsSearchModal: React.FC<Props> = React.memo(({ visible, tracks,
                 haptic="selection"
                 style={styles.matchItem}
               >
-                <Glass radius={26} style={styles.matchGlass}>
+                <View style={styles.matchSurface}>
                   <View style={styles.matchRow}>
                     <CoverArt uri={item.track.artworkUri} size={50} radius={25} />
                     <View style={styles.matchTextCol}>
@@ -299,7 +355,7 @@ export const LyricsSearchModal: React.FC<Props> = React.memo(({ visible, tracks,
                     </View>
                     <Ionicons name="play-circle" size={28} color={colors.accent} style={{ marginLeft: 6 }} />
                   </View>
-                </Glass>
+                </View>
               </PressableScale>
             )}
           />
@@ -312,8 +368,10 @@ export const LyricsSearchModal: React.FC<Props> = React.memo(({ visible, tracks,
 const styles = StyleSheet.create({
   backdrop: {
     flex: 1,
-    backgroundColor: 'rgba(0,0,0,0.65)',
     justifyContent: 'flex-end',
+  },
+  backdropDim: {
+    backgroundColor: 'rgba(0,0,0,0.65)',
   },
   sheet: {
     height: '84%',
@@ -386,9 +444,14 @@ const styles = StyleSheet.create({
   matchItem: {
     marginBottom: 10,
   },
-  matchGlass: {
+  matchSurface: {
     paddingVertical: 10,
     paddingHorizontal: 12,
+    borderRadius: 26,
+    backgroundColor: 'rgba(255,255,255,0.075)',
+    borderWidth: 1,
+    borderColor: colors.strokeGlass,
+    overflow: 'hidden',
   },
   matchRow: {
     flexDirection: 'row',
@@ -427,6 +490,7 @@ const styles = StyleSheet.create({
     ...type.caption,
     fontSize: 12,
     color: 'rgba(255,255,255,0.78)',
+    flexShrink: 1,
   },
   snippetHighlight: {
     color: colors.accent,

@@ -1,12 +1,12 @@
 import React, { forwardRef, useCallback, useEffect, useImperativeHandle, useMemo, useRef, useState } from 'react';
-import { Alert, Animated, Easing, FlatList, LayoutAnimation, PanResponder, Platform, Pressable, RefreshControl, ScrollView, StyleSheet, Text, TextInput, View } from 'react-native';
+import { Alert, Animated, Easing, FlatList, Keyboard, PanResponder, Platform, RefreshControl, ScrollView, StyleSheet, Text, TextInput, View } from 'react-native';
 import { Ionicons } from '@expo/vector-icons';
 import * as Haptics from 'expo-haptics';
 import { LinearGradient } from 'expo-linear-gradient';
 import { TrackFile } from '../types';
 import { colors, type } from '../theme';
 import { CoverArt, Glass, PressableScale } from './ui';
-import { SortOption } from '../services/queueOrder';
+import { SortOption, TrackFilterState } from '../services/queueOrder';
 import { LyricsSearchModal } from './LyricsSearchModal';
 
 export type { SortOption };
@@ -18,7 +18,6 @@ const SORT_LABELS: Record<SortOption, { label: string; icon: keyof typeof Ionico
   recent: { label: 'Недавно добавленные', icon: 'time-outline' },
   title: { label: 'По названию (А–Я)', icon: 'text-outline' },
   artist: { label: 'По артисту', icon: 'person-outline' },
-  album: { label: 'По альбому', icon: 'disc-outline' },
 };
 
 /* ───────── мини-эквалайзер на обложке играющего трека ───────── */
@@ -305,160 +304,6 @@ const QueueRow = React.memo(function QueueRow(p: RowProps) {
   );
 });
 
-/* ───────── меню сортировки: плавное появление ───────── */
-
-const SortMenu: React.FC<{
-  visible: boolean;
-  sortMode: SortOption;
-  searchLyrics: boolean;
-  onlyWithLyrics: boolean;
-  onlyWithArtwork: boolean;
-  onSelect: (m: SortOption) => void;
-  onToggleSearchLyrics: () => void;
-  onToggleOnlyWithLyrics: () => void;
-  onToggleOnlyWithArtwork: () => void;
-  onOpenLyricsSearch: () => void;
-  onClose: () => void;
-}> = ({
-  visible,
-  sortMode,
-  searchLyrics,
-  onlyWithLyrics,
-  onlyWithArtwork,
-  onSelect,
-  onToggleSearchLyrics,
-  onToggleOnlyWithLyrics,
-  onToggleOnlyWithArtwork,
-  onOpenLyricsSearch,
-  onClose,
-}) => {
-  const [mounted, setMounted] = useState(visible);
-  const t = useRef(new Animated.Value(0)).current;
-
-  useEffect(() => {
-    if (visible) {
-      setMounted(true);
-      Animated.spring(t, { toValue: 1, damping: 22, stiffness: 280, mass: 0.8, useNativeDriver: true }).start();
-    } else {
-      Animated.timing(t, { toValue: 0, duration: 180, easing: Easing.out(Easing.cubic), useNativeDriver: true }).start(({ finished }) => {
-        if (finished) setMounted(false);
-      });
-    }
-  }, [visible, t]);
-
-  if (!mounted) return null;
-  return (
-    <>
-      {/* прозрачная подложка: тап мимо закрывает меню */}
-      <Animated.View style={[styles.menuBackdrop, { opacity: t }]}>
-        <Pressable style={StyleSheet.absoluteFill} onPress={onClose} />
-      </Animated.View>
-      <Animated.View
-        style={[
-          styles.menuWrap,
-          {
-            opacity: t,
-            transform: [
-              { translateY: t.interpolate({ inputRange: [0, 1], outputRange: [-12, 0] }) },
-              { scale: t.interpolate({ inputRange: [0, 1], outputRange: [0.90, 1] }) },
-            ],
-          },
-        ]}
-      >
-        <Glass radius={24} intensity={70} style={styles.menuGlass}>
-          <View style={styles.filterInner}>
-            <Text style={styles.menuSectionTitle}>Сортировка</Text>
-            {(['recent', 'title', 'artist', 'album', 'default'] as const).map((opt) => {
-              const active = sortMode === opt;
-              return (
-                <PressableScale key={opt} onPress={() => onSelect(opt)} scaleTo={0.97} haptic="selection">
-                  <View style={[styles.filterOption, active && styles.filterOptionActive]}>
-                    <Ionicons name={SORT_LABELS[opt].icon} size={17} color={active ? colors.onAccent : colors.text} />
-                    <Text style={[styles.filterOptionText, active && styles.filterOptionTextActive]}>{SORT_LABELS[opt].label}</Text>
-                    {active && <Ionicons name="checkmark" size={16} color={colors.onAccent} style={{ marginLeft: 'auto' }} />}
-                  </View>
-                </PressableScale>
-              );
-            })}
-
-            <View style={styles.menuDivider} />
-
-            <Text style={styles.menuSectionTitle}>Фильтры (можно совмещать)</Text>
-            <PressableScale onPress={onToggleOnlyWithLyrics} scaleTo={0.97} haptic="selection">
-              <View style={[styles.filterOption, onlyWithLyrics && styles.filterOptionActive]}>
-                <Ionicons name="musical-note-outline" size={17} color={onlyWithLyrics ? colors.onAccent : colors.text} />
-                <View style={{ flex: 1, paddingRight: 8 }}>
-                  <Text style={[styles.filterOptionText, onlyWithLyrics && styles.filterOptionTextActive]}>
-                    С текстом песни
-                  </Text>
-                </View>
-                <View style={[styles.toggleBox, onlyWithLyrics && styles.toggleBoxActive]}>
-                  {onlyWithLyrics && <Ionicons name="checkmark" size={13} color="#FFFFFF" />}
-                </View>
-              </View>
-            </PressableScale>
-
-            <PressableScale onPress={onToggleOnlyWithArtwork} scaleTo={0.97} haptic="selection">
-              <View style={[styles.filterOption, onlyWithArtwork && styles.filterOptionActive]}>
-                <Ionicons name="image-outline" size={17} color={onlyWithArtwork ? colors.onAccent : colors.text} />
-                <View style={{ flex: 1, paddingRight: 8 }}>
-                  <Text style={[styles.filterOptionText, onlyWithArtwork && styles.filterOptionTextActive]}>
-                    С обложкой
-                  </Text>
-                </View>
-                <View style={[styles.toggleBox, onlyWithArtwork && styles.toggleBoxActive]}>
-                  {onlyWithArtwork && <Ionicons name="checkmark" size={13} color="#FFFFFF" />}
-                </View>
-              </View>
-            </PressableScale>
-
-            <PressableScale onPress={onToggleSearchLyrics} scaleTo={0.97} haptic="selection">
-              <View style={[styles.filterOption, searchLyrics && styles.filterOptionActive]}>
-                <Ionicons name="document-text-outline" size={17} color={searchLyrics ? colors.onAccent : colors.text} />
-                <View style={{ flex: 1, paddingRight: 8 }}>
-                  <Text style={[styles.filterOptionText, searchLyrics && styles.filterOptionTextActive]}>
-                    Искать в текстах
-                  </Text>
-                  <Text style={[styles.filterOptionSub, searchLyrics && styles.filterOptionSubActive]}>
-                    Учитывать слова в поиске очереди
-                  </Text>
-                </View>
-                <View style={[styles.toggleBox, searchLyrics && styles.toggleBoxActive]}>
-                  {searchLyrics && <Ionicons name="checkmark" size={13} color="#FFFFFF" />}
-                </View>
-              </View>
-            </PressableScale>
-
-            <View style={styles.menuDivider} />
-
-            <PressableScale
-              onPress={() => {
-                onClose();
-                onOpenLyricsSearch();
-              }}
-              scaleTo={0.97}
-              haptic="medium"
-            >
-              <View style={styles.filterOption}>
-                <Ionicons name="sparkles-outline" size={17} color={colors.accent} />
-                <View style={{ flex: 1, paddingRight: 8 }}>
-                  <Text style={[styles.filterOptionText, { color: colors.accent, fontWeight: '700' }]}>
-                    Панель поиска в текстах
-                  </Text>
-                  <Text style={styles.filterOptionSub}>
-                    Поиск фрагментов с подсветкой
-                  </Text>
-                </View>
-                <Ionicons name="chevron-forward" size={15} color={colors.accent} />
-              </View>
-            </PressableScale>
-          </View>
-        </Glass>
-      </Animated.View>
-    </>
-  );
-};
-
 /* ───────── ползунок быстрой прокрутки ───────── */
 
 const THUMB_H = 52;
@@ -500,15 +345,22 @@ interface Props {
   isPlaying: boolean;
   searchQuery: string;
   onSearchChange: (q: string) => void;
-  /** сортировка и поиск применяются к самой очереди (в движке), здесь только органы управления */
+  /** сортировка и поиск применяются к самой очереди/каталогу, здесь только органы управления */
   sortMode: SortOption;
-  onSortChange: (m: SortOption) => void;
+  onSortChange?: (m: SortOption) => void;
+  groupByAlbum?: boolean;
+  filterArtist?: string | null;
+  filterAlbum?: string | null;
   searchLyrics?: boolean;
   onSearchLyricsChange?: (v: boolean) => void;
   onlyWithLyrics?: boolean;
   onOnlyWithLyricsChange?: (v: boolean) => void;
   onlyWithArtwork?: boolean;
   onOnlyWithArtworkChange?: (v: boolean) => void;
+  onOpenFilterSheet?: () => void;
+  onUpdateFilter?: (patch: Partial<TrackFilterState>) => void;
+  openLyricsSearchTrigger?: number;
+  visible?: boolean;
   /** играющий трек не подходит под фильтр: он первый в очереди, но в списке не показывается */
   pinned: boolean;
   /** очередь вручную переставлялась при активном фильтре/сортировке */
@@ -535,12 +387,19 @@ export const QueueView: React.FC<Props> = React.memo(({
   onSearchChange,
   sortMode,
   onSortChange,
+  groupByAlbum = false,
+  filterArtist = null,
+  filterAlbum = null,
   searchLyrics = false,
   onSearchLyricsChange,
   onlyWithLyrics = false,
   onOnlyWithLyricsChange,
   onlyWithArtwork = false,
   onOnlyWithArtworkChange,
+  onOpenFilterSheet,
+  onUpdateFilter,
+  openLyricsSearchTrigger = 0,
+  visible = true,
   pinned,
   customReordered = false,
   onResetCustomReorder,
@@ -554,6 +413,7 @@ export const QueueView: React.FC<Props> = React.memo(({
   scrollToCurrentTrigger,
   onGestureActiveChange,
 }) => {
+  void visible;
   const listRef = useRef<FlatList<{ track: TrackFile; qi: number }>>(null);
   const [listH, setListH] = useState(600);
   const thumbY = useRef(new Animated.Value(THUMB_TOP)).current;
@@ -564,8 +424,11 @@ export const QueueView: React.FC<Props> = React.memo(({
   const bubbleRef = useRef<BubbleHandle>(null);
   const guardUntil = useRef(0);
   const [refreshing, setRefreshing] = useState(false);
-  const [showFilterMenu, setShowFilterMenu] = useState(false);
   const [showLyricsSearch, setShowLyricsSearch] = useState(false);
+
+  useEffect(() => {
+    if (openLyricsSearchTrigger > 0) setShowLyricsSearch(true);
+  }, [openLyricsSearchTrigger]);
 
   // Локальная копия списка треков
   const [localTracks, setLocalTracks] = useState(tracks);
@@ -579,29 +442,49 @@ export const QueueView: React.FC<Props> = React.memo(({
   }, [tracks]);
 
   const sortActive = sortMode !== 'default';
-  const filtering = searchQuery.trim().length > 0 || sortActive || searchLyrics || onlyWithLyrics || onlyWithArtwork;
-
-  const handleSelectSort = (mode: SortOption) => {
-    setShowFilterMenu(false);
-    LayoutAnimation.configureNext(LayoutAnimation.Presets.easeInEaseOut);
-    onSortChange(mode);
-  };
+  const filtering =
+    searchQuery.trim().length > 0 ||
+    sortActive ||
+    groupByAlbum ||
+    Boolean(filterArtist) ||
+    Boolean(filterAlbum) ||
+    searchLyrics ||
+    onlyWithLyrics ||
+    onlyWithArtwork;
 
   const handleReset = useCallback(() => {
     Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success);
-    LayoutAnimation.configureNext(LayoutAnimation.Presets.easeInEaseOut);
     onSearchChange('');
-    onSearchLyricsChange?.(false);
-    onOnlyWithLyricsChange?.(false);
-    onOnlyWithArtworkChange?.(false);
-    setShowFilterMenu(false);
-    if (sortMode !== 'default') onSortChange('default');
-    else onResetCustomReorder?.();
-  }, [onSearchChange, onSearchLyricsChange, onOnlyWithLyricsChange, onOnlyWithArtworkChange, onSortChange, sortMode, onResetCustomReorder]);
+    if (onUpdateFilter) {
+      onUpdateFilter({
+        sort: 'default',
+        groupByAlbum: false,
+        artist: null,
+        album: null,
+        searchLyrics: false,
+        onlyWithLyrics: false,
+        onlyWithArtwork: false,
+      });
+    } else {
+      onSearchLyricsChange?.(false);
+      onOnlyWithLyricsChange?.(false);
+      onOnlyWithArtworkChange?.(false);
+      if (sortMode !== 'default') onSortChange?.('default');
+    }
+    onResetCustomReorder?.();
+  }, [
+    onSearchChange,
+    onUpdateFilter,
+    onSearchLyricsChange,
+    onOnlyWithLyricsChange,
+    onOnlyWithArtworkChange,
+    onSortChange,
+    sortMode,
+    onResetCustomReorder,
+  ]);
 
   const handleResetReorder = useCallback(() => {
     Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success);
-    LayoutAnimation.configureNext(LayoutAnimation.Presets.easeInEaseOut);
     onResetCustomReorder?.();
   }, [onResetCustomReorder]);
 
@@ -666,6 +549,8 @@ export const QueueView: React.FC<Props> = React.memo(({
   dataRef.current = data;
   const sortRef = useRef(sortMode);
   sortRef.current = sortMode;
+  const groupByAlbumRef = useRef(groupByAlbum);
+  groupByAlbumRef.current = groupByAlbum;
 
   const showThumb = useCallback(() => {
     if (!thumbShown.current) {
@@ -722,7 +607,13 @@ export const QueueView: React.FC<Props> = React.memo(({
       lastBubbleIdx.current = idx;
       const t = dataRef.current[idx]?.track;
       const mode = sortRef.current;
-      const sub = t ? (mode === 'artist' ? t.artist : mode === 'album' ? t.album || 'Сингл' : t.title) : '';
+      const sub = t
+        ? groupByAlbumRef.current
+          ? t.album || 'Сингл'
+          : mode === 'artist'
+          ? t.artist
+          : t.title
+        : '';
       bubbleRef.current?.show(`${idx + 1} / ${g.n}`, sub);
     }
   }
@@ -818,11 +709,12 @@ export const QueueView: React.FC<Props> = React.memo(({
     [onDeleteTrack]
   );
 
+  const hasMultiple = localTracks.length > 1;
   const renderItem = useCallback(
     ({ item }: { item: { track: TrackFile; qi: number } }) => {
       const isCurrent = currentTrackId ? item.track.id === currentTrackId : item.qi === currentIndex;
       const isPast = false;
-      const canPlayNext = !isCurrent && localTracks.length > 1;
+      const canPlayNext = !isCurrent && hasMultiple;
       return (
         <QueueRow
           track={item.track}
@@ -841,7 +733,7 @@ export const QueueView: React.FC<Props> = React.memo(({
     [
       currentTrackId,
       currentIndex,
-      currentTrackIndex,
+      hasMultiple,
       isPlaying,
       playAt,
       handlePlayNextSwipe,
@@ -852,12 +744,22 @@ export const QueueView: React.FC<Props> = React.memo(({
 
   const activeChipCount =
     (sortActive ? 1 : 0) +
+    (groupByAlbum ? 1 : 0) +
+    (filterAlbum ? 1 : 0) +
+    (filterArtist ? 1 : 0) +
     (onlyWithLyrics ? 1 : 0) +
     (onlyWithArtwork ? 1 : 0) +
     (searchLyrics ? 1 : 0) +
     (customReordered ? 1 : 0);
   const hasActiveChips = activeChipCount > 0;
-  const funnelActive = sortActive || searchLyrics || onlyWithLyrics || onlyWithArtwork || showFilterMenu;
+  const funnelActive =
+    sortActive ||
+    groupByAlbum ||
+    Boolean(filterAlbum) ||
+    Boolean(filterArtist) ||
+    searchLyrics ||
+    onlyWithLyrics ||
+    onlyWithArtwork;
 
   return (
     <View style={{ flex: 1 }}>
@@ -885,7 +787,14 @@ export const QueueView: React.FC<Props> = React.memo(({
               </View>
             </Glass>
           </View>
-          <PressableScale onPress={() => setShowFilterMenu((v) => !v)} hitSlop={6}>
+          <PressableScale
+            onPress={() => {
+              Keyboard.dismiss();
+              onOpenFilterSheet?.();
+            }}
+            hitSlop={6}
+            haptic="selection"
+          >
             <View style={[styles.filterBtn, funnelActive && styles.filterBtnActive]}>
               <Ionicons name="funnel-outline" size={17} color={funnelActive ? colors.onAccent : colors.text} />
             </View>
@@ -916,11 +825,54 @@ export const QueueView: React.FC<Props> = React.memo(({
             onScrollEndDrag={() => onGestureActiveChange?.(false)}
             onMomentumScrollEnd={() => onGestureActiveChange?.(false)}
           >
+            {groupByAlbum && (
+              <PressableScale
+                onPress={() => onUpdateFilter?.({ groupByAlbum: false })}
+                haptic="selection"
+                scaleTo={0.94}
+              >
+                <View style={styles.activeFilterChip}>
+                  <Ionicons name="albums-outline" size={12} color={colors.accent} />
+                  <Text style={styles.activeFilterChipText}>По альбомам</Text>
+                  <Ionicons name="close" size={12} color={colors.text2} />
+                </View>
+              </PressableScale>
+            )}
+            {filterAlbum && (
+              <PressableScale
+                onPress={() => onUpdateFilter?.({ album: null })}
+                haptic="selection"
+                scaleTo={0.94}
+              >
+                <View style={styles.activeFilterChip}>
+                  <Ionicons name="disc-outline" size={12} color={colors.accent} />
+                  <Text style={styles.activeFilterChipText} numberOfLines={1}>
+                    Альбом: {filterAlbum}
+                  </Text>
+                  <Ionicons name="close" size={12} color={colors.text2} />
+                </View>
+              </PressableScale>
+            )}
+            {filterArtist && (
+              <PressableScale
+                onPress={() => onUpdateFilter?.({ artist: null })}
+                haptic="selection"
+                scaleTo={0.94}
+              >
+                <View style={styles.activeFilterChip}>
+                  <Ionicons name="person-outline" size={12} color={colors.accent} />
+                  <Text style={styles.activeFilterChipText} numberOfLines={1}>
+                    Артист: {filterArtist}
+                  </Text>
+                  <Ionicons name="close" size={12} color={colors.text2} />
+                </View>
+              </PressableScale>
+            )}
             {sortActive && (
               <PressableScale
                 onPress={() => {
-                  LayoutAnimation.configureNext(LayoutAnimation.Presets.easeInEaseOut);
-                  onSortChange('default');
+                  if (onUpdateFilter) onUpdateFilter({ sort: 'default' });
+                  else onSortChange?.('default');
                 }}
                 haptic="selection"
                 scaleTo={0.94}
@@ -935,8 +887,8 @@ export const QueueView: React.FC<Props> = React.memo(({
             {onlyWithLyrics && (
               <PressableScale
                 onPress={() => {
-                  LayoutAnimation.configureNext(LayoutAnimation.Presets.easeInEaseOut);
-                  onOnlyWithLyricsChange?.(false);
+                  if (onUpdateFilter) onUpdateFilter({ onlyWithLyrics: false });
+                  else onOnlyWithLyricsChange?.(false);
                 }}
                 haptic="selection"
                 scaleTo={0.94}
@@ -951,8 +903,8 @@ export const QueueView: React.FC<Props> = React.memo(({
             {onlyWithArtwork && (
               <PressableScale
                 onPress={() => {
-                  LayoutAnimation.configureNext(LayoutAnimation.Presets.easeInEaseOut);
-                  onOnlyWithArtworkChange?.(false);
+                  if (onUpdateFilter) onUpdateFilter({ onlyWithArtwork: false });
+                  else onOnlyWithArtworkChange?.(false);
                 }}
                 haptic="selection"
                 scaleTo={0.94}
@@ -967,8 +919,8 @@ export const QueueView: React.FC<Props> = React.memo(({
             {searchLyrics && (
               <PressableScale
                 onPress={() => {
-                  LayoutAnimation.configureNext(LayoutAnimation.Presets.easeInEaseOut);
-                  onSearchLyricsChange?.(false);
+                  if (onUpdateFilter) onUpdateFilter({ searchLyrics: false });
+                  else onSearchLyricsChange?.(false);
                 }}
                 haptic="selection"
                 scaleTo={0.94}
@@ -1097,21 +1049,6 @@ export const QueueView: React.FC<Props> = React.memo(({
           onClose={() => setShowLyricsSearch(false)}
         />
       </View>
-
-      {/* меню сортировки: крепится ровно под кнопкой фильтра с отступом 6px */}
-      <SortMenu
-        visible={showFilterMenu}
-        sortMode={sortMode}
-        searchLyrics={searchLyrics}
-        onlyWithLyrics={onlyWithLyrics}
-        onlyWithArtwork={onlyWithArtwork}
-        onSelect={handleSelectSort}
-        onToggleSearchLyrics={() => onSearchLyricsChange?.(!searchLyrics)}
-        onToggleOnlyWithLyrics={() => onOnlyWithLyricsChange?.(!onlyWithLyrics)}
-        onToggleOnlyWithArtwork={() => onOnlyWithArtworkChange?.(!onlyWithArtwork)}
-        onOpenLyricsSearch={() => setShowLyricsSearch(true)}
-        onClose={() => setShowFilterMenu(false)}
-      />
     </View>
   );
 });
@@ -1140,66 +1077,6 @@ const styles = StyleSheet.create({
     justifyContent: 'center',
   },
   filterBtnActive: { backgroundColor: colors.accent, borderColor: colors.accent },
-  menuBackdrop: { position: 'absolute', top: -300, left: -100, right: -100, bottom: -1000, zIndex: 90 },
-  menuWrap: {
-    position: 'absolute',
-    top: 46,
-    right: 16,
-    width: 260,
-    zIndex: 100,
-    transformOrigin: 'top right',
-    shadowColor: '#000',
-    shadowOffset: { width: 0, height: 12 },
-    shadowOpacity: 0.5,
-    shadowRadius: 24,
-    elevation: 12,
-  },
-  menuGlass: {},
-  filterInner: { padding: 8, gap: 3 },
-  filterOption: { flexDirection: 'row', alignItems: 'center', paddingVertical: 11, paddingHorizontal: 14, borderRadius: 999, gap: 10 },
-  filterOptionActive: { backgroundColor: colors.accent },
-  filterOptionText: { ...type.body, fontSize: 14, color: colors.text, fontWeight: '500' },
-  filterOptionTextActive: { color: colors.onAccent, fontWeight: '700' },
-  menuSectionTitle: {
-    ...type.caption,
-    fontSize: 10,
-    fontWeight: '700',
-    color: colors.text3,
-    textTransform: 'uppercase',
-    paddingHorizontal: 12,
-    paddingTop: 6,
-    paddingBottom: 2,
-    letterSpacing: 0.5,
-  },
-  menuDivider: {
-    height: 1,
-    backgroundColor: 'rgba(255, 255, 255, 0.1)',
-    marginVertical: 4,
-  },
-  filterOptionSub: {
-    ...type.caption,
-    fontSize: 10,
-    color: colors.text3,
-    marginTop: 2,
-    fontWeight: '500',
-  },
-  filterOptionSubActive: {
-    color: 'rgba(8, 8, 8, 0.60)',
-    fontWeight: '500',
-  },
-  toggleBox: {
-    width: 20,
-    height: 20,
-    borderRadius: 10,
-    borderWidth: 1.5,
-    borderColor: 'rgba(255, 255, 255, 0.35)',
-    alignItems: 'center',
-    justifyContent: 'center',
-  },
-  toggleBoxActive: {
-    borderColor: colors.onAccent,
-    backgroundColor: colors.onAccent,
-  },
   metaRow: { flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', marginTop: 10, paddingHorizontal: 4, minHeight: 28 },
   activeFiltersScroll: {
     marginTop: 8,

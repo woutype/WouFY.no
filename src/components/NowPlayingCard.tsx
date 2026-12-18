@@ -304,6 +304,11 @@ export const NowPlayingCard: React.FC<Props> = React.memo(({
             const enterDist = isNext ? 80 : -80;
 
             isSwipeAnimatingRef.current = true;
+            if (isNext) {
+              engineRef.current.next();
+            } else {
+              engineRef.current.previous(true);
+            }
             Animated.parallel([
               Animated.timing(miniSwipeX, {
                 toValue: exitDist,
@@ -320,11 +325,6 @@ export const NowPlayingCard: React.FC<Props> = React.memo(({
               if (!finished) {
                 isSwipeAnimatingRef.current = false;
                 return;
-              }
-              if (isNext) {
-                engineRef.current.next();
-              } else {
-                engineRef.current.previous(true);
               }
 
               miniSwipeX.setValue(enterDist);
@@ -402,7 +402,7 @@ export const NowPlayingCard: React.FC<Props> = React.memo(({
     heroScale,
   } = useMemo(() => {
     const spinFactor = e.interpolate({ inputRange: [0, 0.35, 1], outputRange: [1, 0, 0], extrapolate: 'clamp' });
-    const miniCx = m.miniMargin + 8 + m.thumb / 2;
+    const miniCx = m.miniMargin + 10 + m.thumb / 2;
     const miniCy = 8 + m.miniH / 2;
     return {
       cardY: e.interpolate({ inputRange: [0, 1], outputRange: [m.collapsedTop, 0] }),
@@ -533,7 +533,7 @@ export const NowPlayingCard: React.FC<Props> = React.memo(({
           ]}
           pointerEvents={expanded && showFlipQueue ? 'auto' : 'none'}
         >
-          <Glass radius={28} intensity={75} style={styles.flipCard}>
+          <View style={styles.flipCard}>
             <Pressable style={styles.flipHeader} onPress={() => setFlipped(false)}>
               <View style={styles.flipHeaderLeft}>
                 <Ionicons name="list" size={16} color={colors.accent} />
@@ -563,7 +563,7 @@ export const NowPlayingCard: React.FC<Props> = React.memo(({
                 onClearFilter={onClearFilter}
               />
             )}
-          </Glass>
+          </View>
         </Animated.View>
       </Animated.View>
 
@@ -726,7 +726,10 @@ const styles = StyleSheet.create({
   },
   flipCard: {
     flex: 1,
-    backgroundColor: 'rgba(18, 18, 22, 0.88)',
+    backgroundColor: 'rgba(18,18,22,0.95)',
+    borderWidth: 1,
+    borderColor: colors.strokeGlass,
+    borderRadius: 28,
     overflow: 'hidden',
   },
   flipHeader: {

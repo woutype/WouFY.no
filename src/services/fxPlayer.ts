@@ -39,6 +39,14 @@ let nextId = 1;
 
 export { WoufyFX };
 
+/** Фоновая предзагрузка AVAudioFile в нативный LRU-кэш (0 мс при следующем loadAndPlay) */
+export function preloadFile(uri: string): Promise<void> {
+  if (!uri || !WoufyFX || typeof WoufyFX.preloadFile !== 'function') {
+    return Promise.resolve();
+  }
+  return WoufyFX.preloadFile(uri).catch(() => {});
+}
+
 /** Обработчик кнопок экрана блокировки / Центра управления (ставит движок) */
 export const fxRemote: { handler?: (command: string, position?: number) => void } = {};
 
@@ -163,8 +171,12 @@ export class FxPlayer implements PlayerLike {
         this._duration = d;
         this._loaded = true;
         fx.setVolume(this.id, this._muted ? 0 : this._volume);
-        if (this.lockOwner && this.meta) {
-          fx.setNowPlaying(this.meta.title, this.meta.artist, this.meta.album, this.meta.art, d);
+        // Если у плеера есть подписчик (AudioEngine), он сам обновляет Now Playing в onStatus по новому duration —
+        // не дублируем setNowPlaying из loadAndPlay().then
+        if (this.lockOwner) {
+          if (this.meta && this.statusCbs.size === 0) {
+            fx.setNowPlaying(this.meta.title, this.meta.artist, this.meta.album, this.meta.art, d);
+          }
           this.syncNowPlaying();
         }
         this.emitStatus();
@@ -175,6 +187,11 @@ export class FxPlayer implements PlayerLike {
         fxDiag.lastError = String(e);
         this.emitStatus();
       });
+  }
+
+  /** Фоновая предзагрузка следующего аудиофайла в нативный LRU-кэш (0 мс открытие при переключении) */
+  preloadFile(uri: string): Promise<void> {
+    return preloadFile(uri);
   }
 
   play() {

@@ -74,6 +74,33 @@ interface PressableScaleProps {
   children?: React.ReactNode;
 }
 
+const OUTER_STYLE_KEYS = new Set<string>([
+  'flex',
+  'flexGrow',
+  'flexShrink',
+  'flexBasis',
+  'alignSelf',
+  'width',
+  'minWidth',
+  'maxWidth',
+  'height',
+  'minHeight',
+  'maxHeight',
+  'margin',
+  'marginTop',
+  'marginBottom',
+  'marginLeft',
+  'marginRight',
+  'marginHorizontal',
+  'marginVertical',
+  'position',
+  'top',
+  'bottom',
+  'left',
+  'right',
+  'zIndex',
+]);
+
 export const PressableScale: React.FC<PressableScaleProps> = React.memo(({
   onPress,
   onLongPress,
@@ -89,25 +116,30 @@ export const PressableScale: React.FC<PressableScaleProps> = React.memo(({
   const to = (v: number) =>
     Animated.spring(scale, { toValue: v, useNativeDriver: true, ...springs.snappy }).start();
 
-  const pressableStyle = useMemo(() => {
+  const { outerStyle, innerStyle } = useMemo(() => {
     const flat = (StyleSheet.flatten(style) || {}) as Record<string, any>;
-    const out: Record<string, any> = {};
-    if (flat.flex !== undefined) out.flex = flat.flex;
-    if (flat.flexGrow !== undefined) out.flexGrow = flat.flexGrow;
-    if (flat.flexShrink !== undefined) out.flexShrink = flat.flexShrink;
-    if (flat.alignSelf !== undefined) out.alignSelf = flat.alignSelf;
-    if (flat.width !== undefined) out.width = flat.width;
-    if (flat.height !== undefined) out.height = flat.height;
-    if (flat.minHeight !== undefined) out.minHeight = flat.minHeight;
-    if (flat.maxHeight !== undefined) out.maxHeight = flat.maxHeight;
-    return out;
+    const outer: Record<string, any> = {};
+    const inner: Record<string, any> = {};
+    for (const key of Object.keys(flat)) {
+      const val = flat[key];
+      if (val === undefined) continue;
+      if (OUTER_STYLE_KEYS.has(key)) {
+        outer[key] = val;
+      } else {
+        inner[key] = val;
+      }
+    }
+    if (flat.width !== undefined) inner.width = '100%';
+    if (flat.height !== undefined) inner.height = '100%';
+    if (flat.minHeight !== undefined) inner.minHeight = flat.minHeight;
+    return { outerStyle: outer as ViewStyle, innerStyle: inner as ViewStyle };
   }, [style]);
 
   return (
     <Pressable
       disabled={disabled}
       hitSlop={hitSlop}
-      style={pressableStyle}
+      style={outerStyle}
       onLayout={onLayout}
       onPressIn={() => to(scaleTo)}
       onPressOut={() => to(1)}
@@ -119,7 +151,7 @@ export const PressableScale: React.FC<PressableScaleProps> = React.memo(({
         onPress?.();
       }}
     >
-      <Animated.View style={[style, { transform: [{ scale }] }]}>{children}</Animated.View>
+      <Animated.View style={[innerStyle, { transform: [{ scale }] }]}>{children}</Animated.View>
     </Pressable>
   );
 });

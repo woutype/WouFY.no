@@ -4,10 +4,7 @@ import {
   Easing,
   FlatList,
   LayoutAnimation,
-  Modal,
   PanResponder,
-  Pressable,
-  ScrollView,
   StyleSheet,
   Text,
   View,
@@ -17,18 +14,11 @@ import * as Haptics from 'expo-haptics';
 import { RepeatMode, TrackFile } from '../types';
 import { colors, type } from '../theme';
 import { CoverArt, Glass, PressableScale } from './ui';
-import { SortOption, canonicalArtistKey, splitArtists, UNKNOWN_ARTIST } from '../services/queueOrder';
-
-const QUEUE_SORT_LABELS: Record<SortOption, { label: string; icon: keyof typeof Ionicons.glyphMap }> = {
-  default: { label: 'По умолчанию', icon: 'reorder-two-outline' },
-  recent: { label: 'Недавно добавленные', icon: 'time-outline' },
-  title: { label: 'По названию (А–Я)', icon: 'text-outline' },
-  artist: { label: 'По артисту', icon: 'person-outline' },
-  album: { label: 'По альбому', icon: 'disc-outline' },
-};
+import { SortOption } from '../services/queueOrder';
 
 export interface QueueFilterPatch {
   sort?: SortOption;
+  groupByAlbum?: boolean;
   artist?: string | null;
   album?: string | null;
   onlyWithLyrics?: boolean;
@@ -46,11 +36,13 @@ interface Props {
   customReordered?: boolean;
   activeFilterLabel: string | null;
   sortMode?: SortOption;
+  groupByAlbum?: boolean;
   filterArtist?: string | null;
   filterAlbum?: string | null;
   onlyWithLyrics?: boolean;
   onlyWithArtwork?: boolean;
   onUpdateFilter?: (patch: QueueFilterPatch) => void;
+  onOpenFilterSheet?: () => void;
   onSelectTrack: (queueIndex: number, track: TrackFile) => void;
   onEnqueueNext: (track: TrackFile) => void;
   onMove?: (from: number, to: number) => void;
@@ -61,6 +53,8 @@ interface Props {
   bottomPad?: number;
   /** Компактный режим для обратной стороны 3D-обложки на основном плеере */
   compact?: boolean;
+  /** Когда вкладка скрыта, замораживаем пересчёт списков чтобы скип треков на главном плеере не тратил CPU */
+  visible?: boolean;
 }
 
 interface UpcomingEntry {
@@ -81,6 +75,176 @@ const ROW_H_COMPACT = 51;
 const NOW_H_FULL = 68;
 const HEADER_H_FULL = 32;
 const HEADER_H_COMPACT = 26;
+
+const PastQueueRow: React.FC<{
+  track: TrackFile;
+  queueIndex: number;
+  hasActiveDrag: boolean;
+  onSelectTrack: (queueIndex: number, track: TrackFile) => void;
+  onEnqueueNext: (track: TrackFile) => void;
+  onGestureActiveChange?: (active: boolean) => void;
+}> = React.memo(({ track, queueIndex, hasActiveDrag, onSelectTrack, onEnqueueNext, onGestureActiveChange }) => {
+  const swipeX = useRef(new Animated.Value(0)).current;
+  const swipeProg = useRef(new Animated.Value(0)).current;
+  const swipingRef = useRef(false);
+  const armedRef = useRef(false);
+  const committingRef = useRef(false);
+
+  const cbRef = useRef({
+    track,
+    queueIndex,
+    onSelectTrack,
+    onEnqueueNext,
+    onGestureActiveChange,
+  });
+  cbRef.current = {
+    track,
+    queueIndex,
+    onSelectTrack,
+    onEnqueueNext,
+    onGestureActiveChange,
+  };
+
+  const handleRowPress = useCallback(() => {
+    if (committingRef.current) return;
+    cbRef.current.onSelectTrack(cbRef.current.queueIndex, cbRef.current.track);
+  }, []);
+
+  const resetSwipe = useCallback(() => {
+    cbRef.current.onGestureActiveChange?.(false);
+    Animated.parallel([
+      Animated.spring(swipeX, { toValue: 0, damping: 20, stiffness: 280, mass: 0.7, useNativeDriver: true }),
+      Animated.spring(swipeProg, { toValue: 0, damping: 20, stiffness: 280, mass: 0.7, useNativeDriver: true }),
+    ]).start();
+  }, [swipeX, swipeProg]);
+
+  const handlePan = useRef(
+    PanResponder.create({
+      onStartShouldSetPanResponder: () => !committingRef.current,
+      onStartShouldSetPanResponderCapture: () => !committingRef.current,
+      onMoveShouldSetPanResponder: (_, g) => !committingRef.current && g.dx < -3,
+      onPanResponderTerminationRequest: () => false,
+      onPanResponderGrant: () => {
+        swipingRef.current = false;
+        armedRef.current = false;
+        cbRef.current.onGestureActiveChange?.(true);
+      },
+      onPanResponderMove: (_, g) => {
+        if (committingRef.current) return;
+        if (!swipingRef.current) {
+          if (g.dx < -6 && Math.abs(g.dx) > Math.abs(g.dy) * 1.15) {
+            swipingRef.current = true;
+            Haptics.selectionAsync();
+          } else {
+            return;
+          }
+        }
+        const clampedX = Math.max(-120, Math.min(0, g.dx));
+        const prog = Math.min(1, Math.max(0, -clampedX / SWIPE_THRESHOLD));
+        swipeX.setValue(clampedX * 0.86);
+        swipeProg.setValue(prog);
+        if (prog >= 1 && !armedRef.current) {
+          armedRef.current = true;
+          Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Medium);
+        } else if (prog < 0.85 && armedRef.current) {
+          armedRef.current = false;
+          Haptics.selectionAsync();
+        }
+      },
+      onPanResponderRelease: (_, g) => {
+        const wasSwiping = swipingRef.current;
+        swipingRef.current = false;
+        if (wasSwiping && !committingRef.current) {
+          const ready = -g.dx >= SWIPE_THRESHOLD || (g.dx < -22 && g.vx < -0.35);
+          if (ready) {
+            committingRef.current = true;
+            cbRef.current.onGestureActiveChange?.(false);
+            const tr = cbRef.current.track;
+            Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success);
+            Animated.parallel([
+              Animated.timing(swipeX, { toValue: -360, duration: 150, easing: Easing.in(Easing.cubic), useNativeDriver: true }),
+              Animated.timing(swipeProg, { toValue: 0, duration: 120, useNativeDriver: true }),
+            ]).start(() => {
+              swipeX.setValue(0);
+              committingRef.current = false;
+              cbRef.current.onEnqueueNext(tr);
+            });
+            return;
+          }
+        }
+        resetSwipe();
+      },
+      onPanResponderTerminate: () => {
+        swipingRef.current = false;
+        if (!committingRef.current) resetSwipe();
+      },
+    })
+  ).current;
+
+  const { spin, linesOpacity, linesScale, arrowOpacity, arrowScale, hintOpacity, hintTranslateX } = useMemo(
+    () => ({
+      spin: swipeProg.interpolate({ inputRange: [0, 1], outputRange: ['0deg', '-360deg'] }),
+      linesOpacity: swipeProg.interpolate({ inputRange: [0, 0.45, 0.8], outputRange: [1, 0.25, 0] }),
+      linesScale: swipeProg.interpolate({ inputRange: [0, 0.8], outputRange: [1, 0.4] }),
+      arrowOpacity: swipeProg.interpolate({ inputRange: [0.15, 0.6, 1], outputRange: [0, 0.85, 1] }),
+      arrowScale: swipeProg.interpolate({ inputRange: [0, 0.6, 1], outputRange: [0.3, 0.95, 1.12] }),
+      hintOpacity: swipeProg.interpolate({ inputRange: [0, 0.7, 1], outputRange: [0, 0, 1] }),
+      hintTranslateX: swipeProg.interpolate({ inputRange: [0, 1], outputRange: [10, 0] }),
+    }),
+    [swipeProg]
+  );
+
+  return (
+    <View style={[styles.rowWrap, styles.pastRow]}>
+      <Animated.View
+        pointerEvents="none"
+        style={[
+          styles.swipeHintPill,
+          { opacity: hintOpacity, transform: [{ translateX: hintTranslateX }] },
+        ]}
+      >
+        <Text style={styles.swipeHintText}>Следующим</Text>
+      </Animated.View>
+
+      <Animated.View style={[styles.rowInner, { transform: [{ translateX: swipeX }] }]}>
+        <PressableScale
+          onPress={handleRowPress}
+          scaleTo={0.985}
+          haptic="light"
+          style={styles.rowMain}
+          disabled={hasActiveDrag}
+        >
+          <CoverArt uri={track.artworkUri} size={44} radius={22} />
+          <View style={styles.rowText}>
+            <Text style={[styles.rowTitle, { color: colors.text2 }]} numberOfLines={1}>
+              {track.title}
+            </Text>
+            <Text style={styles.rowArtist} numberOfLines={1}>
+              {track.artist}
+              {track.album && track.album !== 'Сингл' ? ` · ${track.album}` : ''}
+            </Text>
+          </View>
+        </PressableScale>
+
+        <View
+          style={styles.pastHandle}
+          {...handlePan.panHandlers}
+          hitSlop={{ top: 8, bottom: 8, left: 24, right: 12 }}
+        >
+          <Animated.View style={[styles.handleDropletBg, { opacity: arrowOpacity }]} />
+          <Animated.View style={[styles.handleIconWrap, { transform: [{ rotate: spin }] }]}>
+            <Animated.View style={[styles.iconAbs, { opacity: linesOpacity, transform: [{ scale: linesScale }] }]}>
+              <Ionicons name="chevron-back" size={18} color={colors.text3} />
+            </Animated.View>
+            <Animated.View style={[styles.iconAbs, { opacity: arrowOpacity, transform: [{ scale: arrowScale }] }]}>
+              <Ionicons name="arrow-up" size={20} color={colors.onAccent} />
+            </Animated.View>
+          </Animated.View>
+        </View>
+      </Animated.View>
+    </View>
+  );
+});
 
 const QueueHandleRow: React.FC<{
   track: TrackFile;
@@ -307,7 +471,6 @@ const QueueHandleRow: React.FC<{
 
 export const UpcomingQueueView: React.FC<Props> = React.memo(({
   queue,
-  allTracks,
   currentIndex,
   isPlaying,
   shuffle,
@@ -316,11 +479,12 @@ export const UpcomingQueueView: React.FC<Props> = React.memo(({
   customReordered = false,
   activeFilterLabel,
   sortMode = 'default',
+  groupByAlbum = false,
   filterArtist = null,
   filterAlbum = null,
   onlyWithLyrics = false,
   onlyWithArtwork = false,
-  onUpdateFilter,
+  onOpenFilterSheet,
   onSelectTrack,
   onEnqueueNext,
   onMove,
@@ -330,10 +494,10 @@ export const UpcomingQueueView: React.FC<Props> = React.memo(({
   scrollToCurrentTrigger,
   bottomPad = 24,
   compact = false,
+  visible = true,
 }) => {
   const listRef = useRef<FlatList<QueueRowItem>>(null);
-  const currentTrack = currentIndex >= 0 ? queue[currentIndex] : undefined;
-  const [showFilterModal, setShowFilterModal] = useState(false);
+  const isActive = visible || compact;
 
   const rowStep = compact ? ROW_H_COMPACT : ROW_H_FULL;
   const headerH = compact ? HEADER_H_COMPACT : HEADER_H_FULL;
@@ -341,48 +505,27 @@ export const UpcomingQueueView: React.FC<Props> = React.memo(({
   const listTop = compact ? 2 : 4;
   const padBottom = compact ? 12 : bottomPad;
 
-  // Уникальные альбомы и артисты (без дублей по регистру) для комбинируемого фильтра очереди
-  const { albumsList, artistsList } = useMemo(() => {
-    const src = allTracks && allTracks.length > 0 ? allTracks : queue;
-    const albumMap = new Map<string, string>();
-    const artistMap = new Map<string, { name: string; count: number }>();
-
-    for (const t of src) {
-      const alb = t.album?.trim();
-      if (alb && alb !== 'Сингл') {
-        const key = alb.toLowerCase();
-        if (!albumMap.has(key)) albumMap.set(key, alb);
-      }
-      for (const a of splitArtists(t.artist)) {
-        if (!a || a === UNKNOWN_ARTIST) continue;
-        const key = canonicalArtistKey(a);
-        const cur = artistMap.get(key);
-        if (!cur) {
-          artistMap.set(key, { name: a, count: 1 });
-        } else {
-          cur.count += 1;
-          const curMixed = cur.name !== cur.name.toUpperCase() && cur.name !== cur.name.toLowerCase();
-          const newMixed = a !== a.toUpperCase() && a !== a.toLowerCase();
-          if (newMixed && !curMixed) cur.name = a;
-        }
-      }
-    }
-
-    const albums = Array.from(albumMap.values()).sort((a, b) => a.localeCompare(b, ['ru', 'en'], { sensitivity: 'base' }));
-    const artists = Array.from(artistMap.values())
-      .sort((a, b) => b.count - a.count || a.name.localeCompare(b.name, ['ru', 'en'], { sensitivity: 'base' }))
-      .map((x) => x.name);
-    return { albumsList: albums, artistsList: artists };
-  }, [allTracks, queue]);
-
+  // Замораживаем вычисление pastTracks / computedUpcoming, пока вкладка «Очередь» скрыта —
+  // при нажатии Next/Prev на главном плеере не тратим CPU на пересборку скрытого FlatList
+  const frozenPastRef = useRef<{ track: TrackFile; queueIndex: number }[]>([]);
   const pastTracks = useMemo(() => {
-    if (compact || currentIndex <= 0) return [];
-    return queue.slice(0, currentIndex).map((track, qi) => ({ track, queueIndex: qi }));
-  }, [queue, currentIndex, compact]);
+    if (!isActive) return frozenPastRef.current;
+    const next =
+      compact || currentIndex <= 0
+        ? []
+        : queue.slice(0, currentIndex).map((track, qi) => ({ track, queueIndex: qi }));
+    frozenPastRef.current = next;
+    return next;
+  }, [isActive, queue, currentIndex, compact]);
 
+  const frozenUpcomingRef = useRef<UpcomingEntry[]>([]);
   const computedUpcoming = useMemo<UpcomingEntry[]>(() => {
+    if (!isActive) return frozenUpcomingRef.current;
     const n = queue.length;
-    if (n === 0 || currentIndex < 0) return [];
+    if (n === 0 || currentIndex < 0) {
+      frozenUpcomingRef.current = [];
+      return frozenUpcomingRef.current;
+    }
     const afterCur = queue.slice(currentIndex + 1).map((track, i) => ({
       track,
       queueIndex: currentIndex + 1 + i,
@@ -399,22 +542,31 @@ export const UpcomingQueueView: React.FC<Props> = React.memo(({
     const all = [...afterCur, ...wrapped];
     const clampedUpNext = Math.min(upNextCount, afterCur.length);
     for (let i = 0; i < clampedUpNext; i++) all[i].isUpNext = true;
+    frozenUpcomingRef.current = all;
     return all;
-  }, [queue, currentIndex, upNextCount, repeat, compact]);
+  }, [isActive, queue, currentIndex, upNextCount, repeat, compact]);
+
+  const frozenCurrentRef = useRef<TrackFile | undefined>(undefined);
+  const currentTrack = useMemo(() => {
+    if (!isActive) return frozenCurrentRef.current;
+    const cur = currentIndex >= 0 ? queue[currentIndex] : undefined;
+    frozenCurrentRef.current = cur;
+    return cur;
+  }, [isActive, queue, currentIndex]);
 
   const [drag, setDrag] = useState<{ id: string } | null>(null);
   const [localUpcoming, setLocalUpcoming] = useState<UpcomingEntry[]>(computedUpcoming);
   const guardUntil = useRef(0);
 
   useEffect(() => {
-    if (drag) return;
+    if (drag || !isActive) return;
     const wait = guardUntil.current - Date.now();
     if (wait > 0) {
       const t = setTimeout(() => setLocalUpcoming(computedUpcoming), wait + 20);
       return () => clearTimeout(t);
     }
     setLocalUpcoming(computedUpcoming);
-  }, [computedUpcoming, drag]);
+  }, [computedUpcoming, drag, isActive]);
 
   const items = useMemo<QueueRowItem[]>(() => {
     const out: QueueRowItem[] = [];
@@ -424,7 +576,7 @@ export const UpcomingQueueView: React.FC<Props> = React.memo(({
       for (const entry of pastTracks) {
         out.push({
           kind: 'past',
-          key: `past-${entry.track.id}-${entry.queueIndex}`,
+          key: `past-${entry.track.id}`,
           track: entry.track,
           queueIndex: entry.queueIndex,
         });
@@ -435,7 +587,7 @@ export const UpcomingQueueView: React.FC<Props> = React.memo(({
       out.push({ kind: 'header', key: 'hdr-now', title: 'Сейчас играет' });
       out.push({
         kind: 'now',
-        key: `now-${currentTrack.id}-${currentIndex}`,
+        key: `now-${currentTrack.id}`,
         track: currentTrack,
         queueIndex: currentIndex,
       });
@@ -448,7 +600,7 @@ export const UpcomingQueueView: React.FC<Props> = React.memo(({
         const entry = localUpcoming[i];
         out.push({
           kind: 'track',
-          key: `up-${entry.track.id}-${entry.queueIndex}`,
+          key: `up-${entry.track.id}`,
           track: entry.track,
           queueIndex: entry.queueIndex,
           upIdx: i,
@@ -469,7 +621,7 @@ export const UpcomingQueueView: React.FC<Props> = React.memo(({
       rest.forEach((entry, idx) => {
         out.push({
           kind: 'track',
-          key: `q-${entry.track.id}-${entry.queueIndex}`,
+          key: `q-${entry.track.id}`,
           track: entry.track,
           queueIndex: entry.queueIndex,
           upIdx: upCount + idx,
@@ -511,7 +663,7 @@ export const UpcomingQueueView: React.FC<Props> = React.memo(({
     [itemLayouts, rowStep]
   );
 
-  // При открытии вкладки «Очередь» (или смене трека) мягко позиционируем список на «Сейчас играет»,
+  // При открытии вкладки «Очередь» мягко позиционируем список на «Сейчас играет»,
   // чтобы предыдущие треки оставались сверху и к ним можно было легко пролистнуть пальцем вверх.
   const scrollToNow = useCallback(
     (animated = false) => {
@@ -788,27 +940,14 @@ export const UpcomingQueueView: React.FC<Props> = React.memo(({
       }
       if (item.kind === 'past') {
         return (
-          <View style={[styles.rowWrap, styles.pastRow]}>
-            <PressableScale
-              onPress={() => onSelectTrack(item.queueIndex, item.track)}
-              scaleTo={0.985}
-              haptic="light"
-              style={styles.rowMain}
-              disabled={drag !== null}
-            >
-              <CoverArt uri={item.track.artworkUri} size={44} radius={22} />
-              <View style={styles.rowText}>
-                <Text style={[styles.rowTitle, { color: colors.text2 }]} numberOfLines={1}>
-                  {item.track.title}
-                </Text>
-                <Text style={styles.rowArtist} numberOfLines={1}>
-                  {item.track.artist}
-                  {item.track.album && item.track.album !== 'Сингл' ? ` · ${item.track.album}` : ''}
-                </Text>
-              </View>
-              <Ionicons name="return-up-back-outline" size={16} color={colors.text3} style={{ marginRight: 10 }} />
-            </PressableScale>
-          </View>
+          <PastQueueRow
+            track={item.track}
+            queueIndex={item.queueIndex}
+            hasActiveDrag={drag !== null}
+            onSelectTrack={onSelectTrack}
+            onEnqueueNext={onEnqueueNext}
+            onGestureActiveChange={onGestureActiveChange}
+          />
         );
       }
       if (item.kind === 'now') {
@@ -859,6 +998,7 @@ export const UpcomingQueueView: React.FC<Props> = React.memo(({
   const hasFilterActive =
     Boolean(activeFilterLabel) ||
     sortMode !== 'default' ||
+    groupByAlbum ||
     Boolean(filterArtist) ||
     Boolean(filterAlbum) ||
     onlyWithLyrics ||
@@ -871,69 +1011,68 @@ export const UpcomingQueueView: React.FC<Props> = React.memo(({
   return (
     <View style={styles.container}>
       {!compact && (
-        <View style={styles.toolbarWrap}>
-          <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={styles.toolbarRow}>
-            {onUpdateFilter && (
-              <PressableScale
-                onPress={() => {
-                  Haptics.selectionAsync();
-                  setShowFilterModal(true);
-                }}
-                scaleTo={0.95}
-              >
-                <Glass radius={999} style={[styles.toolBtn, hasFilterActive && styles.toolBtnActive]}>
-                  <View style={styles.toolBtnInner}>
-                    <Ionicons
-                      name="options-outline"
-                      size={15}
-                      color={hasFilterActive ? colors.accent : colors.text}
-                    />
-                    <Text style={[styles.toolBtnText, hasFilterActive && { color: colors.accent }]}>
-                      Фильтры
-                    </Text>
-                  </View>
-                </Glass>
-              </PressableScale>
-            )}
+        <View style={styles.toolbarRow}>
+          {onOpenFilterSheet && (
+            <PressableScale
+              onPress={() => {
+                Haptics.selectionAsync();
+                onOpenFilterSheet();
+              }}
+              scaleTo={0.95}
+              haptic="none"
+            >
+              <Glass radius={999} style={[styles.toolBtn, hasFilterActive && styles.toolBtnActive]}>
+                <View style={styles.toolBtnInner}>
+                  <Ionicons
+                    name="options-outline"
+                    size={15}
+                    color={hasFilterActive ? colors.accent : colors.text}
+                  />
+                  <Text style={[styles.toolBtnText, hasFilterActive && { color: colors.accent }]}>
+                    Фильтры
+                  </Text>
+                </View>
+              </Glass>
+            </PressableScale>
+          )}
 
-            {hasFilterActive && onClearFilter && (
-              <PressableScale
-                onPress={() => {
-                  Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success);
-                  LayoutAnimation.configureNext(LayoutAnimation.Presets.easeInEaseOut);
-                  onClearFilter();
-                }}
-                scaleTo={0.95}
-              >
-                <Glass radius={999} style={styles.toolBtn}>
-                  <View style={styles.toolBtnInner}>
-                    <Ionicons name="close-circle-outline" size={15} color={colors.text2} />
-                    <Text style={styles.toolBtnText}>Сбросить фильтр</Text>
-                  </View>
-                </Glass>
-              </PressableScale>
-            )}
+          {hasFilterActive && onClearFilter && (
+            <PressableScale
+              onPress={() => {
+                Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success);
+                onClearFilter();
+              }}
+              scaleTo={0.95}
+              haptic="none"
+            >
+              <Glass radius={999} style={styles.toolBtn}>
+                <View style={styles.toolBtnInner}>
+                  <Ionicons name="close-circle-outline" size={15} color={colors.text2} />
+                  <Text style={styles.toolBtnText}>Сбросить фильтр</Text>
+                </View>
+              </Glass>
+            </PressableScale>
+          )}
 
-            {onResetQueue && (
-              <PressableScale
-                onPress={() => {
-                  Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success);
-                  LayoutAnimation.configureNext(LayoutAnimation.Presets.easeInEaseOut);
-                  onResetQueue();
-                }}
-                scaleTo={0.95}
-              >
-                <Glass radius={999} style={[styles.toolBtn, !hasCustomQueue && { opacity: 0.65 }]}>
-                  <View style={styles.toolBtnInner}>
-                    <Ionicons name="refresh-outline" size={15} color={hasCustomQueue ? colors.text : colors.text2} />
-                    <Text style={[styles.toolBtnText, !hasCustomQueue && { color: colors.text2 }]}>
-                      Сбросить очередь
-                    </Text>
-                  </View>
-                </Glass>
-              </PressableScale>
-            )}
-          </ScrollView>
+          {onResetQueue && (
+            <PressableScale
+              onPress={() => {
+                Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success);
+                onResetQueue();
+              }}
+              scaleTo={0.95}
+              haptic="none"
+            >
+              <Glass radius={999} style={[styles.toolBtn, !hasCustomQueue && { opacity: 0.65 }]}>
+                <View style={styles.toolBtnInner}>
+                  <Ionicons name="refresh-outline" size={15} color={hasCustomQueue ? colors.text : colors.text2} />
+                  <Text style={[styles.toolBtnText, !hasCustomQueue && { color: colors.text2 }]}>
+                    Сбросить очередь
+                  </Text>
+                </View>
+              </Glass>
+            </PressableScale>
+          )}
         </View>
       )}
 
@@ -1026,219 +1165,6 @@ export const UpcomingQueueView: React.FC<Props> = React.memo(({
           </Animated.View>
         )}
       </View>
-
-      {/* Модальное меню комбинируемых фильтров Очереди */}
-      {!compact && onUpdateFilter && (
-        <Modal
-          visible={showFilterModal}
-          transparent
-          animationType="fade"
-          onRequestClose={() => setShowFilterModal(false)}
-        >
-          <View style={styles.filterModalBackdrop}>
-            <Pressable style={StyleSheet.absoluteFill} onPress={() => setShowFilterModal(false)} />
-            <View style={styles.filterModalCardWrap}>
-              <Glass radius={26} intensity={82} style={styles.filterModalCard}>
-                <View style={styles.filterModalHeader}>
-                  <Text style={styles.filterModalTitle}>Фильтры очереди</Text>
-                  <PressableScale onPress={() => setShowFilterModal(false)} hitSlop={8}>
-                    <Ionicons name="close" size={22} color={colors.text2} />
-                  </PressableScale>
-                </View>
-
-                <ScrollView
-                  showsVerticalScrollIndicator={false}
-                  contentContainerStyle={styles.filterModalBody}
-                >
-                  <Text style={styles.filterSectionTitle}>Сортировка</Text>
-                  {(['default', 'recent', 'title', 'artist', 'album'] as const).map((opt) => {
-                    const active = sortMode === opt;
-                    return (
-                      <PressableScale
-                        key={opt}
-                        onPress={() => {
-                          Haptics.selectionAsync();
-                          onUpdateFilter({ sort: opt });
-                        }}
-                        scaleTo={0.97}
-                      >
-                        <View style={[styles.filterOption, active && styles.filterOptionActive]}>
-                          <Ionicons
-                            name={QUEUE_SORT_LABELS[opt].icon}
-                            size={17}
-                            color={active ? colors.onAccent : colors.text}
-                          />
-                          <Text style={[styles.filterOptionText, active && styles.filterOptionTextActive]}>
-                            {QUEUE_SORT_LABELS[opt].label}
-                          </Text>
-                          {active && (
-                            <Ionicons name="checkmark" size={16} color={colors.onAccent} style={{ marginLeft: 'auto' }} />
-                          )}
-                        </View>
-                      </PressableScale>
-                    );
-                  })}
-
-                  <View style={styles.filterDivider} />
-
-                  <Text style={styles.filterSectionTitle}>Фильтры (можно совмещать)</Text>
-                  <PressableScale
-                    onPress={() => {
-                      Haptics.selectionAsync();
-                      onUpdateFilter({ onlyWithLyrics: !onlyWithLyrics });
-                    }}
-                    scaleTo={0.97}
-                  >
-                    <View style={[styles.filterOption, onlyWithLyrics && styles.filterOptionActive]}>
-                      <Ionicons
-                        name="musical-note-outline"
-                        size={17}
-                        color={onlyWithLyrics ? colors.onAccent : colors.text}
-                      />
-                      <Text style={[styles.filterOptionText, onlyWithLyrics && styles.filterOptionTextActive]}>
-                        С текстом песни
-                      </Text>
-                      {onlyWithLyrics && (
-                        <Ionicons name="checkmark" size={16} color={colors.onAccent} style={{ marginLeft: 'auto' }} />
-                      )}
-                    </View>
-                  </PressableScale>
-
-                  <PressableScale
-                    onPress={() => {
-                      Haptics.selectionAsync();
-                      onUpdateFilter({ onlyWithArtwork: !onlyWithArtwork });
-                    }}
-                    scaleTo={0.97}
-                  >
-                    <View style={[styles.filterOption, onlyWithArtwork && styles.filterOptionActive]}>
-                      <Ionicons
-                        name="image-outline"
-                        size={17}
-                        color={onlyWithArtwork ? colors.onAccent : colors.text}
-                      />
-                      <Text style={[styles.filterOptionText, onlyWithArtwork && styles.filterOptionTextActive]}>
-                        С обложкой
-                      </Text>
-                      {onlyWithArtwork && (
-                        <Ionicons name="checkmark" size={16} color={colors.onAccent} style={{ marginLeft: 'auto' }} />
-                      )}
-                    </View>
-                  </PressableScale>
-
-                  {albumsList.length > 0 && (
-                    <>
-                      <View style={styles.filterDivider} />
-                      <Text style={styles.filterSectionTitle}>По альбому</Text>
-                      <ScrollView
-                        horizontal
-                        showsHorizontalScrollIndicator={false}
-                        contentContainerStyle={styles.chipRow}
-                      >
-                        {albumsList.map((alb) => {
-                          const active = filterAlbum?.toLowerCase() === alb.toLowerCase();
-                          return (
-                            <PressableScale
-                              key={alb}
-                              onPress={() => {
-                                Haptics.selectionAsync();
-                                onUpdateFilter({ album: active ? null : alb });
-                              }}
-                              scaleTo={0.95}
-                            >
-                              <View style={[styles.selectChip, active && styles.selectChipActive]}>
-                                <Ionicons
-                                  name="disc-outline"
-                                  size={13}
-                                  color={active ? colors.onAccent : colors.text2}
-                                />
-                                <Text
-                                  style={[styles.selectChipText, active && styles.selectChipTextActive]}
-                                  numberOfLines={1}
-                                >
-                                  {alb}
-                                </Text>
-                              </View>
-                            </PressableScale>
-                          );
-                        })}
-                      </ScrollView>
-                    </>
-                  )}
-
-                  {artistsList.length > 0 && (
-                    <>
-                      <View style={styles.filterDivider} />
-                      <Text style={styles.filterSectionTitle}>По артисту</Text>
-                      <ScrollView
-                        horizontal
-                        showsHorizontalScrollIndicator={false}
-                        contentContainerStyle={styles.chipRow}
-                      >
-                        {artistsList.map((art) => {
-                          const active =
-                            Boolean(filterArtist) &&
-                            canonicalArtistKey(filterArtist!) === canonicalArtistKey(art);
-                          return (
-                            <PressableScale
-                              key={art}
-                              onPress={() => {
-                                Haptics.selectionAsync();
-                                onUpdateFilter({ artist: active ? null : art });
-                              }}
-                              scaleTo={0.95}
-                            >
-                              <View style={[styles.selectChip, active && styles.selectChipActive]}>
-                                <Ionicons
-                                  name="person-outline"
-                                  size={13}
-                                  color={active ? colors.onAccent : colors.text2}
-                                />
-                                <Text
-                                  style={[styles.selectChipText, active && styles.selectChipTextActive]}
-                                  numberOfLines={1}
-                                >
-                                  {art}
-                                </Text>
-                              </View>
-                            </PressableScale>
-                          );
-                        })}
-                      </ScrollView>
-                    </>
-                  )}
-                </ScrollView>
-
-                <View style={styles.filterModalFooter}>
-                  {hasFilterActive && onClearFilter && (
-                    <PressableScale
-                      onPress={() => {
-                        Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light);
-                        onClearFilter();
-                      }}
-                      scaleTo={0.96}
-                      style={{ flex: 1 }}
-                    >
-                      <View style={styles.footerResetBtn}>
-                        <Text style={styles.footerResetText}>Сбросить</Text>
-                      </View>
-                    </PressableScale>
-                  )}
-                  <PressableScale
-                    onPress={() => setShowFilterModal(false)}
-                    scaleTo={0.96}
-                    style={{ flex: 1 }}
-                  >
-                    <View style={styles.footerDoneBtn}>
-                      <Text style={styles.footerDoneText}>Готово</Text>
-                    </View>
-                  </PressableScale>
-                </View>
-              </Glass>
-            </View>
-          </View>
-        </Modal>
-      )}
     </View>
   );
 });
@@ -1256,8 +1182,7 @@ const styles = StyleSheet.create({
     paddingHorizontal: 12,
     paddingVertical: 6,
   },
-  filterBannerText: { ...type.caption, color: colors.text, fontWeight: '600', maxWidth: 210 },
-  nowWrap: { paddingHorizontal: 16, marginBottom: 8 },
+  filterBannerText: { ...type.caption, color: colors.text, fontWeight: '600', maxWidth: 240 },
   nowCard: { marginTop: 6 },
   nowRow: { flexDirection: 'row', alignItems: 'center', paddingVertical: 8, paddingHorizontal: 10, gap: 12 },
   nowTitle: { ...type.headline, fontSize: 15.5, fontWeight: '700', color: colors.text },
@@ -1323,6 +1248,12 @@ const styles = StyleSheet.create({
     alignItems: 'center',
     justifyContent: 'center',
   },
+  pastHandle: {
+    width: 50,
+    height: 50,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
   handleCompact: { width: 40, height: 40 },
   handleDropletBg: {
     position: 'absolute',
@@ -1337,92 +1268,18 @@ const styles = StyleSheet.create({
   emptyCompact: { paddingVertical: 28, paddingHorizontal: 14 },
   emptyText: { ...type.headline, fontSize: 15, color: colors.text2, textAlign: 'center' },
   emptySub: { ...type.caption, color: colors.text3, textAlign: 'center', lineHeight: 17 },
-  toolbarWrap: { paddingBottom: 8 },
-  toolbarRow: { paddingHorizontal: 16, gap: 8, alignItems: 'center' },
+  toolbarRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    flexWrap: 'wrap',
+    gap: 8,
+    paddingHorizontal: 16,
+    paddingBottom: 8,
+  },
   toolBtn: { height: 34 },
   toolBtnActive: { borderWidth: 1, borderColor: 'rgba(255,255,255,0.28)' },
   toolBtnInner: { flexDirection: 'row', alignItems: 'center', gap: 6, paddingHorizontal: 13, height: 34 },
   toolBtnText: { ...type.caption, fontSize: 12.5, fontWeight: '700', color: colors.text },
   pastRow: { opacity: 0.64 },
   nowListItem: { height: NOW_H_FULL, justifyContent: 'center' },
-  filterModalBackdrop: {
-    flex: 1,
-    backgroundColor: 'rgba(0,0,0,0.58)',
-    justifyContent: 'center',
-    paddingHorizontal: 18,
-    paddingVertical: 32,
-  },
-  filterModalCardWrap: { maxHeight: '82%', width: '100%', maxWidth: 400, alignSelf: 'center' },
-  filterModalCard: { overflow: 'hidden' },
-  filterModalHeader: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    justifyContent: 'space-between',
-    paddingHorizontal: 18,
-    paddingTop: 16,
-    paddingBottom: 10,
-  },
-  filterModalTitle: { ...type.headline, fontSize: 17, fontWeight: '700', color: colors.text },
-  filterModalBody: { paddingHorizontal: 14, paddingBottom: 12, gap: 4 },
-  filterSectionTitle: {
-    ...type.caption,
-    fontSize: 11,
-    fontWeight: '700',
-    color: colors.text3,
-    textTransform: 'uppercase',
-    letterSpacing: 0.6,
-    paddingHorizontal: 6,
-    paddingTop: 4,
-    paddingBottom: 4,
-  },
-  filterOption: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 10,
-    paddingHorizontal: 12,
-    paddingVertical: 10,
-    borderRadius: 14,
-  },
-  filterOptionActive: { backgroundColor: colors.accent },
-  filterOptionText: { ...type.body, fontSize: 14.5, fontWeight: '600', color: colors.text },
-  filterOptionTextActive: { color: colors.onAccent, fontWeight: '700' },
-  filterDivider: { height: 1, backgroundColor: 'rgba(255,255,255,0.09)', marginVertical: 8 },
-  chipRow: { gap: 8, paddingVertical: 4, paddingHorizontal: 2 },
-  selectChip: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 6,
-    paddingHorizontal: 12,
-    paddingVertical: 7,
-    borderRadius: 999,
-    backgroundColor: 'rgba(255,255,255,0.09)',
-    maxWidth: 190,
-  },
-  selectChipActive: { backgroundColor: colors.accent },
-  selectChipText: { ...type.caption, fontSize: 13, fontWeight: '600', color: colors.text },
-  selectChipTextActive: { color: colors.onAccent, fontWeight: '700' },
-  filterModalFooter: {
-    flexDirection: 'row',
-    gap: 10,
-    paddingHorizontal: 14,
-    paddingVertical: 12,
-    borderTopWidth: 1,
-    borderTopColor: 'rgba(255,255,255,0.08)',
-  },
-  footerResetBtn: {
-    height: 40,
-    borderRadius: 14,
-    backgroundColor: 'rgba(255,255,255,0.09)',
-    alignItems: 'center',
-    justifyContent: 'center',
-  },
-  footerResetText: { ...type.caption, fontSize: 13.5, fontWeight: '700', color: colors.text2 },
-  footerDoneBtn: {
-    height: 40,
-    borderRadius: 14,
-    backgroundColor: colors.accent,
-    alignItems: 'center',
-    justifyContent: 'center',
-  },
-  footerDoneText: { ...type.caption, fontSize: 13.5, fontWeight: '700', color: colors.onAccent },
 });

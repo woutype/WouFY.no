@@ -27,6 +27,30 @@ export interface LyricsData {
 
 export const isSectionLine = (t: string) => /^\(.*\)$/.test(t) || /^\[[^\]\d][^\]]*\]$/.test(t);
 
+type LyricsVocalTimeCb = (trackId: string, vocalStartSec: number) => void;
+let onLyricsVocalTimeCb: LyricsVocalTimeCb | null = null;
+
+/** Регистрирует колбэк для обновления vocalStartSec при сохранении синхро-текста (без циклического импорта с bpm.ts) */
+export function setOnLyricsVocalTime(cb: LyricsVocalTimeCb | null) {
+  onLyricsVocalTimeCb = cb;
+}
+
+/** Возвращает время (сек) первой настоящей вокальной строки (не секции, >= 2 алфавитно-цифровых/кириллических символов, в [0.5, 90]) */
+export function extractFirstVocalTime(lines: { time: number; text: string }[]): number | undefined {
+  let best: number | undefined;
+  for (const l of lines) {
+    if (!Number.isFinite(l.time) || l.time < 0.5 || l.time > 90) continue;
+    const text = (l.text || '').trim();
+    if (!text || isSectionLine(text)) continue;
+    const stripped = text.replace(/[^a-zA-Z0-9\u0400-\u04FF]/g, '');
+    if (stripped.length < 2) continue;
+    if (best === undefined || l.time < best) {
+      best = l.time;
+    }
+  }
+  return best !== undefined ? Math.round(best * 1000) / 1000 : undefined;
+}
+
 const TS_RE = /\[(\d{1,3}):(\d{1,2})(?:[.:](\d{1,3}))?\]/g;
 
 /** Разбор LRC: несколько меток в строке, [offset:], игнор служебных тегов и слов <mm:ss.xx> */
@@ -538,6 +562,55 @@ export async function fetchOnlineLrc(track: TrackFile, duration: number): Promis
   return r?.synced ?? null;
 }
 
+/**
+ * Чисто локальное определение времени первого вокала (0 сетевых запросов):
+ *  1. track.syncedLyrics
+ *  2. parseLrc(track.lyrics)
+ *  3. локальный кэш .lrc и .lrc рядом с файлом
+ */
+export async function resolveLocalVocalStartSec(track: TrackFile): Promise<number | undefined> {
+  if (track.syncedLyrics && track.syncedLyrics.length >= 2) {
+    const t = extractFirstVocalTime(track.syncedLyrics);
+    if (t !== undefined) return t;
+  }
+
+  if (track.lyrics) {
+    const parsed = parseLrc(track.lyrics);
+    if (parsed) {
+      const t = extractFirstVocalTime(parsed);
+      if (t !== undefined) return t;
+    }
+  }
+
+  const safeId = (track.id || `${track.artist}_${track.title}`).replace(/[^a-zA-Z0-9_\u0400-\u04FF]/g, '_');
+  const baseUri = track.uri ? track.uri.replace(/\.[^/.]+$/, '') : '';
+  const candidates = [
+    cachePathFor(track),
+    `${CACHE_DIR}${safeId}.lrc`,
+    `${LEGACY_CACHE_DIR}${safeId}.lrc`,
+    track.lrcUri,
+    baseUri ? `${baseUri}.lrc` : undefined,
+  ];
+  const seen = new Set<string>();
+  for (const path of candidates) {
+    if (!path || seen.has(path)) continue;
+    seen.add(path);
+    try {
+      const info = await FileSystem.getInfoAsync(path);
+      if (!info.exists) continue;
+      const raw = await FileSystem.readAsStringAsync(path);
+      if (!raw || !raw.trim()) continue;
+      const parsed = parseLrc(raw);
+      if (!parsed) continue;
+      const t = extractFirstVocalTime(parsed);
+      if (t !== undefined) return t;
+    } catch {
+      /* ignore */
+    }
+  }
+  return undefined;
+}
+
 /** Свои/сохранённые тексты: .lrc рядом с треком (положил пользователь) и локальный кэш приложения (в т.ч. ручная разметка и сдвиг) */
 async function loadCuratedLrc(track: TrackFile, duration = 0): Promise<LyricsData | null> {
   const tryRead = async (path: string): Promise<LyricsData | null> => {
@@ -683,6 +756,15 @@ export async function saveLrc(track: TrackFile, lines: LyricLine[], embedInFile 
     const resolvedUri = resolveTrackUri(track.uri || track.id);
     const synced = lines.map((l) => ({ time: l.time, text: l.text }));
     embedLyricsIntoMp3(resolvedUri, body, synced).catch(() => {});
+  }
+
+  const vocalSec = extractFirstVocalTime(lines);
+  if (vocalSec !== undefined) {
+    try {
+      onLyricsVocalTimeCb?.(track.id, vocalSec);
+    } catch {
+      /* ignore */
+    }
   }
 
   return cp;

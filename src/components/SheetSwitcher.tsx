@@ -269,29 +269,31 @@ export const SheetSwitcher: React.FC<Props> = React.memo(({ onOpenQueue, onOpenL
       )}
 
       {/* 2. Всплывающая подсказка над ползунком при движении вверх */}
-      <Animated.View
-        pointerEvents="none"
-        style={[
-          styles.tooltipWrap,
-          {
-            opacity: tooltipOpacity,
-            transform: [{ translateY: y }],
-          },
-        ]}
-      >
-        <Glass radius={999} style={[styles.tooltipGlass, shareReady && styles.tooltipGlassReady]}>
-          <View style={styles.tooltipInner}>
-            <Ionicons
-              name={shareReady ? 'checkmark-circle' : 'arrow-up-circle-outline'}
-              size={15}
-              color={shareReady ? colors.text : colors.text2}
-            />
-            <Text style={[styles.tooltipText, shareReady && styles.tooltipTextReady]}>
-              {shareReady ? 'Отпустите, чтобы поделиться' : 'Тяните к центру экрана'}
-            </Text>
-          </View>
-        </Glass>
-      </Animated.View>
+      {shareActive && (
+        <Animated.View
+          pointerEvents="none"
+          style={[
+            styles.tooltipWrap,
+            {
+              opacity: tooltipOpacity,
+              transform: [{ translateY: y }],
+            },
+          ]}
+        >
+          <Glass radius={999} style={[styles.tooltipGlass, shareReady && styles.tooltipGlassReady]}>
+            <View style={styles.tooltipInner}>
+              <Ionicons
+                name={shareReady ? 'checkmark-circle' : 'arrow-up-circle-outline'}
+                size={15}
+                color={shareReady ? colors.text : colors.text2}
+              />
+              <Text style={[styles.tooltipText, shareReady && styles.tooltipTextReady]}>
+                {shareReady ? 'Отпустите, чтобы поделиться' : 'Тяните к центру экрана'}
+              </Text>
+            </View>
+          </Glass>
+        </Animated.View>
+      )}
 
       {/* 3. Плашка переключателя Текст / Очередь (растворяется при движении вверх) */}
       <Animated.View style={{ width: '100%', opacity: trackBarOpacity }} onLayout={onLayout}>

@@ -173,7 +173,7 @@ final class MashupStemAU: AUAudioUnit, @unchecked Sendable {
         let lowGain = (1.0 - vCur) * (1.0 + 0.10 * bCur)
         let midCenterGain = (1.0 + 0.22 * vCur) * (1.0 - 0.94 * bCur)
         let midSideGain = (1.0 - 0.88 * vCur) * (1.0 + 0.28 * bCur)
-        let airGain = (1.0 - 0.55 * vCur) * (1.0 + 0.08 * bCur)
+        let airGain = (1.0 - 0.78 * vCur) * (1.0 + 0.08 * bCur)
 
         let procMid = m * midCenterGain
         let procSide = s * midSideGain

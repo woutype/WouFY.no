@@ -4,13 +4,13 @@ import { BpmRecord, BeatGridRecord, getState, patchState, resolveTrackUri } from
 import { WoufyFX } from '../../modules/woufy-fx';
 import {
   EnvelopeBuilder,
-  fitBeatGrid,
+  fitBeatGridAsync,
   fitGlobalPhase,
   alignPhaseToKick,
   detectIntroAndDrop,
   onsetOf,
   preSmoothWindows,
-  estimateBpmMulti,
+  estimateBpmMultiAsync,
   mixedOnset,
   OnsetWindow,
   windowPercussiveness,
@@ -18,6 +18,7 @@ import {
   HOP,
 } from './bpmAnalyzer';
 import { embedId3TagsAndCover } from './id3Writer';
+import { resolveLocalVocalStartSec, setOnLyricsVocalTime } from './lyrics';
 
 const WIN1_SEC = 20; // окно у начала трека: темп + фаза (нужна треку B — он входит с начала)
 const WIN2_SEC = 16; // дополнительные окна по всему треку для глобальной фазово-когерентной подгонки
@@ -32,13 +33,14 @@ const NATIVE = (() => {
   }
 })();
 /** версия алгоритма: результаты старых версий пересчитываются */
-const ALGO = 5;
+const ALGO = 6;
 
 type Listener = () => void;
 
 interface Window {
   energies: number[];
   lows: number[];
+  midVoc?: number[];
   sr: number;
   /** медиа-время начала первого хопа окна */
   c: number;
@@ -73,6 +75,7 @@ class BpmService {
   private paused = false;
   private pausedByMix = false;
   private pausedByPlay = false;
+  private requestTimer: ReturnType<typeof setTimeout> | null = null;
   private tags = new Map<string, number>();
   /** растёт при каждом изменении — дёшево отслеживать из React */
   version = 0;
@@ -175,13 +178,34 @@ class BpmService {
     this.emit();
   }
 
+  /** Обновляет точное время первого вокала из синхронизированного текста (сохраняется в BeatGridRecord) */
+  setVocalStart(id: string, sec: number) {
+    if (!id || !Number.isFinite(sec) || sec < 0.5 || sec > 90) return;
+    const rounded = round3(sec);
+    const bpm = { ...(getState().bpm ?? {}) };
+    const prev = bpm[id];
+    if (!prev?.grid) return;
+    if (prev.grid.vocalFromLyrics && prev.grid.vocalStartSec === rounded) return;
+    bpm[id] = {
+      ...prev,
+      grid: {
+        ...prev.grid,
+        vocalStartSec: rounded,
+        vocalFromLyrics: true,
+      },
+    };
+    patchState({ bpm });
+    this.emit();
+  }
+
   /** Пауза анализа во время активного воспроизведения музыки */
   setActivePlayback(isPlaying: boolean) {
     this.pausedByPlay = isPlaying;
     this.applyPause();
   }
 
-  /** Поставить трек в очередь анализа (если сетка битов ещё неизвестна). urgent — в начало очереди. */
+  /** Поставить трек в очередь анализа (если сетка битов ещё неизвестна). urgent — в начало очереди.
+   *  Дебаунс 600 мс гарантирует, что быстрое пролистывание Next/Prev не запускает DSP. */
   request(track: TrackFile | undefined, urgent = false) {
     if (!track) return;
     const rec = getState().bpm?.[track.id];
@@ -191,12 +215,16 @@ class BpmService {
       if (urgent) {
         this.queue = [track, ...this.queue.filter((t) => t.id !== track.id)];
       }
-      return;
+    } else {
+      this.queued.add(track.id);
+      if (urgent) this.queue.unshift(track);
+      else this.queue.push(track);
     }
-    this.queued.add(track.id);
-    if (urgent) this.queue.unshift(track);
-    else this.queue.push(track);
-    this.pump();
+    if (this.requestTimer) clearTimeout(this.requestTimer);
+    this.requestTimer = setTimeout(() => {
+      this.requestTimer = null;
+      this.pump();
+    }, 600);
   }
 
   private async pump() {
@@ -308,7 +336,7 @@ class BpmService {
               try {
                 const r = await WoufyFX!.analyzeWindow(resolvedUri, start, len);
                 if (r.energies.length < Math.ceil(6 / (HOP / r.sr))) return null;
-                return { energies: r.energies, lows: r.lows, sr: r.sr, c: r.c };
+                return { energies: r.energies, lows: r.lows, midVoc: r.midVoc, sr: r.sr, c: r.c };
               } catch {
                 return null;
               }
@@ -343,8 +371,8 @@ class BpmService {
             if (dur < 45) {
               starts.push({ start: 0, len: Math.max(10, dur - 1) });
             } else {
-              // Интро (для точного старта/дропа трека B), центр (дропы/припевы) и аутро (для выхода трека A)
-              starts.push({ start: 0, len: Math.min(28, dur * 0.25) });
+              // Интро (для точного старта/дропа/вокала трека B), центр (дропы/припевы) и аутро (для выхода трека A)
+              starts.push({ start: 0, len: Math.min(48, dur * 0.35) });
               for (const frac of [0.25, 0.45, 0.65]) {
                 const st = Math.max(0, Math.min(dur - WIN2_SEC - 1, dur * frac));
                 const len = Math.min(frac === 0.45 ? WIN1_SEC : WIN2_SEC, dur - st - 1);
@@ -379,7 +407,8 @@ class BpmService {
           if (done) return;
           let center = manualBpm;
           if (!center) {
-            const est = estimateBpmMulti(onsetWindows);
+            const est = await estimateBpmMultiAsync(onsetWindows, () => done);
+            if (done) return;
             if (!est || est.confidence <= 1.12) {
               if (!tagBpm) return finish(null);
               center = tagBpm;
@@ -403,7 +432,15 @@ class BpmService {
             if ((w.weight ?? 0) > (primary.weight ?? 0)) primary = w;
           }
           const searchRadius = prevRec?.source === 'manual' ? 0.005 : 0.018;
-          const fit1 = fitBeatGrid(primary.onset, primary.dt, center * (1 - searchRadius), center * (1 + searchRadius), 0.02);
+          const fit1 = await fitBeatGridAsync(
+            primary.onset,
+            primary.dt,
+            center * (1 - searchRadius),
+            center * (1 + searchRadius),
+            0.02,
+            () => done
+          );
+          if (done) return;
           if (!fit1) return finish(null);
 
           let bpm = prevRec?.source === 'manual' ? center : fit1.bpm;
@@ -416,7 +453,8 @@ class BpmService {
             const sortedWins = [...onsetWindows].sort((a, b) => a.c - b.c);
             const perWinFits: { t: number; weight: number }[] = [];
             for (const w of sortedWins) {
-              const f = fitBeatGrid(w.onset, w.dt, bpm * 0.994, bpm * 1.006, 0.005);
+              const f = await fitBeatGridAsync(w.onset, w.dt, bpm * 0.994, bpm * 1.006, 0.005, () => done);
+              if (done) return;
               if (f) perWinFits.push({ t: w.c + f.offset, weight: w.weight ?? 1 });
             }
             if (perWinFits.length >= 2) {
@@ -506,15 +544,22 @@ class BpmService {
                   HOP / introRaw.sr,
                   introRaw.c,
                   finalBpm,
-                  alignedPhase
+                  alignedPhase,
+                  introRaw.midVoc
                 )
               : {};
 
-          // Если у трека есть синхронизированный текст — точное время первой строчки вокала приоритетнее
-          const firstVocalLine = track.syncedLyrics?.find(
-            (l) => l.time >= 4 && l.time <= 48 && l.text.trim().length > 1 && !/^[\(\[]/.test(l.text.trim())
-          );
-          const dropSec = firstVocalLine ? round3(firstVocalLine.time) : introInfo.dropSec;
+          // Чисто локальный поиск точного времени первого вокала из синхро-текстов (приоритетнее акустики)
+          const localLyricsVocal = await resolveLocalVocalStartSec(track);
+          if (done) return;
+          const preservedLyricsVocal =
+            prevRec?.grid?.vocalFromLyrics && prevRec.grid.vocalStartSec !== undefined
+              ? prevRec.grid.vocalStartSec
+              : undefined;
+          const lyricsVocal = localLyricsVocal ?? preservedLyricsVocal;
+          const vocalFromLyrics = lyricsVocal !== undefined;
+          const vocalStartSec = lyricsVocal ?? introInfo.vocalStartSec ?? introInfo.dropSec;
+          const dropSec = introInfo.dropSec ?? vocalStartSec;
 
           finish({
             bpm: Math.round((manualBpm ?? finalBpm) * 100) / 100,
@@ -522,7 +567,9 @@ class BpmService {
               bpm: finalBpm,
               phase: round3(alignedPhase),
               firstBeatSec: introInfo.firstBeatSec,
-              dropSec,
+              dropSec: dropSec !== undefined ? round3(dropSec) : undefined,
+              vocalStartSec: vocalStartSec !== undefined ? round3(vocalStartSec) : undefined,
+              vocalFromLyrics: vocalFromLyrics || undefined,
             },
           });
         } catch (e) {
@@ -535,3 +582,4 @@ class BpmService {
 }
 
 export const bpmService = new BpmService();
+setOnLyricsVocalTime((id, sec) => bpmService.setVocalStart(id, sec));

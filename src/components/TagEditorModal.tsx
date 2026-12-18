@@ -23,7 +23,7 @@ import { Ionicons } from '@expo/vector-icons';
 import * as Haptics from 'expo-haptics';
 import { TrackFile } from '../types';
 import { colors, type } from '../theme';
-import { CoverArt, Glass, PressableScale } from './ui';
+import { CoverArt, PressableScale } from './ui';
 import { downloadCoverToCache, OnlineCoverResult, searchOnlineCovers } from '../services/onlineArtwork';
 import { splitArtists } from '../services/queueOrder';
 import { fetchOnlineLyrics, parseLrc, saveLrc } from '../services/lyrics';
@@ -73,7 +73,10 @@ export const TagEditorModal: React.FC<Props> = React.memo(({ visible, track, onS
   const [onlineCovers, setOnlineCovers] = useState<OnlineCoverResult[]>([]);
   const [searchError, setSearchError] = useState<string | null>(null);
 
+  const [render, setRender] = useState(visible);
   const panY = useRef(new Animated.Value(winH)).current;
+  const fade = useRef(new Animated.Value(visible ? 1 : 0)).current;
+  const closingRef = useRef(false);
 
   useEffect(() => {
     if (track) {
@@ -98,22 +101,68 @@ export const TagEditorModal: React.FC<Props> = React.memo(({ visible, track, onS
 
   useEffect(() => {
     if (visible) {
+      closingRef.current = false;
+      setRender(true);
+      panY.stopAnimation();
+      fade.stopAnimation();
       panY.setValue(sheetHRef.current);
-      Animated.spring(panY, {
-        toValue: 0,
-        damping: 24,
-        stiffness: 220,
-        useNativeDriver: true,
-      }).start();
+      fade.setValue(0);
+      Animated.parallel([
+        Animated.spring(panY, {
+          toValue: 0,
+          damping: 24,
+          stiffness: 220,
+          useNativeDriver: true,
+        }),
+        Animated.timing(fade, {
+          toValue: 1,
+          duration: 200,
+          useNativeDriver: true,
+        }),
+      ]).start();
+    } else if (render) {
+      if (closingRef.current) {
+        closingRef.current = false;
+        setRender(false);
+        return;
+      }
+      Animated.parallel([
+        Animated.timing(panY, {
+          toValue: sheetHRef.current,
+          duration: 200,
+          useNativeDriver: true,
+        }),
+        Animated.timing(fade, {
+          toValue: 0,
+          duration: 180,
+          useNativeDriver: true,
+        }),
+      ]).start(({ finished }) => {
+        if (finished) setRender(false);
+      });
     }
-  }, [visible, panY]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [visible, panY, fade]);
 
   const handleClose = () => {
-    Animated.timing(panY, {
-      toValue: sheetHRef.current,
-      duration: 200,
-      useNativeDriver: true,
-    }).start(() => onClose());
+    if (closingRef.current) return;
+    closingRef.current = true;
+    Animated.parallel([
+      Animated.timing(panY, {
+        toValue: sheetHRef.current,
+        duration: 200,
+        useNativeDriver: true,
+      }),
+      Animated.timing(fade, {
+        toValue: 0,
+        duration: 180,
+        useNativeDriver: true,
+      }),
+    ]).start(({ finished }) => {
+      if (!finished) return;
+      setRender(false);
+      onClose();
+    });
   };
   const handleCloseRef = useRef(handleClose);
   handleCloseRef.current = handleClose;
@@ -122,17 +171,26 @@ export const TagEditorModal: React.FC<Props> = React.memo(({ visible, track, onS
     PanResponder.create({
       onMoveShouldSetPanResponder: (_, g) => g.dy > 12 && Math.abs(g.dy) > Math.abs(g.dx) * 1.5,
       onPanResponderMove: (_, g) => {
-        if (g.dy > 0) panY.setValue(g.dy);
+        if (g.dy > 0) {
+          panY.setValue(g.dy);
+          fade.setValue(Math.max(0, 1 - g.dy / Math.max(1, sheetHRef.current * 0.7)));
+        }
       },
       onPanResponderRelease: (_, g) => {
         if (g.dy > 140 || g.vy > 0.6) {
           handleCloseRef.current();
         } else {
-          Animated.spring(panY, { toValue: 0, useNativeDriver: true, damping: 20 }).start();
+          Animated.parallel([
+            Animated.spring(panY, { toValue: 0, useNativeDriver: true, damping: 20 }),
+            Animated.timing(fade, { toValue: 1, duration: 150, useNativeDriver: true }),
+          ]).start();
         }
       },
       onPanResponderTerminate: () => {
-        Animated.spring(panY, { toValue: 0, useNativeDriver: true, damping: 20 }).start();
+        Animated.parallel([
+          Animated.spring(panY, { toValue: 0, useNativeDriver: true, damping: 20 }),
+          Animated.timing(fade, { toValue: 1, duration: 150, useNativeDriver: true }),
+        ]).start();
       },
     })
   ).current;
@@ -319,12 +377,14 @@ export const TagEditorModal: React.FC<Props> = React.memo(({ visible, track, onS
   const parsedArtists = splitArtists(artist);
   const showArtistHint = parsedArtists.length > 1;
 
-  if (!visible && !track) return null;
+  if (!render || !track) return null;
 
   return (
-    <Modal visible={visible} transparent animationType="fade" onRequestClose={handleClose}>
+    <Modal visible transparent animationType="none" statusBarTranslucent onRequestClose={handleClose}>
       <View style={styles.backdrop}>
-        <Pressable style={StyleSheet.absoluteFill} onPress={handleClose} />
+        <Animated.View style={[StyleSheet.absoluteFill, styles.backdropDim, { opacity: fade }]}>
+          <Pressable style={StyleSheet.absoluteFill} onPress={handleClose} />
+        </Animated.View>
         <Animated.View style={[styles.sheet, { transform: [{ translateY: panY }] }]}>
           {Platform.OS === 'ios' ? (
             <BlurView intensity={55} tint="dark" style={StyleSheet.absoluteFill} />
@@ -332,6 +392,7 @@ export const TagEditorModal: React.FC<Props> = React.memo(({ visible, track, onS
           <KeyboardAvoidingView
             style={styles.sheetContent}
             behavior={Platform.OS === 'ios' ? 'padding' : undefined}
+            keyboardVerticalOffset={Math.round(winH * 0.08)}
           >
             {/* Grabber */}
             <View style={styles.headerArea} {...panResponder.panHandlers}>
@@ -357,12 +418,12 @@ export const TagEditorModal: React.FC<Props> = React.memo(({ visible, track, onS
                 <View style={styles.coverActions}>
                   {/* Выбрать из галереи */}
                   <PressableScale onPress={handlePickDeviceImage} scaleTo={0.96} haptic="light">
-                    <Glass radius={999} style={styles.actionGlass}>
+                    <View style={styles.actionSurface}>
                       <View style={styles.actionBtnInner}>
                         <Ionicons name="images-outline" size={17} color={colors.accent} />
                         <Text style={styles.actionBtnText}>Выбрать из галереи</Text>
                       </View>
-                    </Glass>
+                    </View>
                   </PressableScale>
 
                   {/* Найти в iTunes */}
@@ -372,7 +433,7 @@ export const TagEditorModal: React.FC<Props> = React.memo(({ visible, track, onS
                     haptic="light"
                     disabled={searching || downloading}
                   >
-                    <Glass radius={999} style={styles.actionGlass}>
+                    <View style={styles.actionSurface}>
                       <View style={styles.actionBtnInner}>
                         {searching ? (
                           <ActivityIndicator size="small" color={colors.accent} />
@@ -383,7 +444,7 @@ export const TagEditorModal: React.FC<Props> = React.memo(({ visible, track, onS
                           {searching ? 'Поиск в iTunes…' : 'Найти в сети (HD)'}
                         </Text>
                       </View>
-                    </Glass>
+                    </View>
                   </PressableScale>
 
                   {artworkUri && (
@@ -431,7 +492,7 @@ export const TagEditorModal: React.FC<Props> = React.memo(({ visible, track, onS
                 {/* Название */}
                 <View style={styles.fieldBlock}>
                   <Text style={styles.fieldLabel}>Название трека</Text>
-                  <Glass radius={23} style={styles.inputGlass}>
+                  <View style={styles.inputSurface}>
                     <View style={styles.inputRow}>
                       <TextInput
                         style={styles.input}
@@ -447,13 +508,13 @@ export const TagEditorModal: React.FC<Props> = React.memo(({ visible, track, onS
                         </PressableScale>
                       )}
                     </View>
-                  </Glass>
+                  </View>
                 </View>
 
                 {/* Артист */}
                 <View style={styles.fieldBlock}>
                   <Text style={styles.fieldLabel}>Артист / Исполнители</Text>
-                  <Glass radius={23} style={styles.inputGlass}>
+                  <View style={styles.inputSurface}>
                     <View style={styles.inputRow}>
                       <TextInput
                         style={styles.input}
@@ -469,7 +530,7 @@ export const TagEditorModal: React.FC<Props> = React.memo(({ visible, track, onS
                         </PressableScale>
                       )}
                     </View>
-                  </Glass>
+                  </View>
                   {showArtistHint && (
                     <View style={styles.artistHintRow}>
                       <Ionicons name="people-outline" size={14} color={colors.accent} />
@@ -483,7 +544,7 @@ export const TagEditorModal: React.FC<Props> = React.memo(({ visible, track, onS
                 {/* Альбом */}
                 <View style={styles.fieldBlock}>
                   <Text style={styles.fieldLabel}>Альбом</Text>
-                  <Glass radius={23} style={styles.inputGlass}>
+                  <View style={styles.inputSurface}>
                     <View style={styles.inputRow}>
                       <TextInput
                         style={styles.input}
@@ -499,14 +560,14 @@ export const TagEditorModal: React.FC<Props> = React.memo(({ visible, track, onS
                         </PressableScale>
                       )}
                     </View>
-                  </Glass>
+                  </View>
                 </View>
 
                 {/* Год и Жанр в одну строку */}
                 <View style={styles.rowTwoCols}>
                   <View style={[styles.fieldBlock, { flex: 1 }]}>
                     <Text style={styles.fieldLabel}>Год выпуска</Text>
-                    <Glass radius={23} style={styles.inputGlass}>
+                    <View style={styles.inputSurface}>
                       <TextInput
                         style={styles.input}
                         value={year}
@@ -516,12 +577,12 @@ export const TagEditorModal: React.FC<Props> = React.memo(({ visible, track, onS
                         keyboardType="numeric"
                         maxLength={4}
                       />
-                    </Glass>
+                    </View>
                   </View>
 
                   <View style={[styles.fieldBlock, { flex: 1.4 }]}>
                     <Text style={styles.fieldLabel}>Жанр</Text>
-                    <Glass radius={23} style={styles.inputGlass}>
+                    <View style={styles.inputSurface}>
                       <TextInput
                         style={styles.input}
                         value={genre}
@@ -529,14 +590,14 @@ export const TagEditorModal: React.FC<Props> = React.memo(({ visible, track, onS
                         placeholder="Хип-хоп, Рок…"
                         placeholderTextColor={colors.text3}
                       />
-                    </Glass>
+                    </View>
                   </View>
                 </View>
 
                 {/* Номер дорожки */}
                 <View style={styles.fieldBlock}>
                   <Text style={styles.fieldLabel}>Номер дорожки в альбоме</Text>
-                  <Glass radius={23} style={styles.inputGlass}>
+                  <View style={styles.inputSurface}>
                     <TextInput
                       style={styles.input}
                       value={trackNumber}
@@ -546,13 +607,13 @@ export const TagEditorModal: React.FC<Props> = React.memo(({ visible, track, onS
                       keyboardType="numeric"
                       maxLength={3}
                     />
-                  </Glass>
+                  </View>
                 </View>
 
                 {/* Текст песни (Lyrics) */}
                 <View style={styles.fieldBlock}>
                   <View style={styles.lyricsHeaderRow}>
-                    <Text style={styles.fieldLabel}>Текст песни (Lyrics)</Text>
+                    <Text style={[styles.fieldLabel, { flexShrink: 1 }]}>Текст песни (Lyrics)</Text>
                     <View style={styles.lyricsActions}>
                       <PressableScale onPress={handleOpenGenius} scaleTo={0.92} haptic="light">
                         <View style={styles.lyricsChip}>
@@ -591,7 +652,7 @@ export const TagEditorModal: React.FC<Props> = React.memo(({ visible, track, onS
                       )}
                     </View>
                   </View>
-                  <Glass radius={22} style={styles.lyricsGlass}>
+                  <View style={styles.lyricsSurface}>
                     <TextInput
                       style={styles.lyricsInput}
                       value={lyrics}
@@ -605,7 +666,7 @@ export const TagEditorModal: React.FC<Props> = React.memo(({ visible, track, onS
                       scrollEnabled={false}
                       textAlignVertical="top"
                     />
-                  </Glass>
+                  </View>
                 </View>
               </View>
 
@@ -621,8 +682,10 @@ export const TagEditorModal: React.FC<Props> = React.memo(({ visible, track, onS
 const styles = StyleSheet.create({
   backdrop: {
     flex: 1,
-    backgroundColor: 'rgba(0,0,0,0.65)',
     justifyContent: 'flex-end',
+  },
+  backdropDim: {
+    backgroundColor: 'rgba(0,0,0,0.65)',
   },
   sheet: {
     height: '92%',
@@ -693,8 +756,13 @@ const styles = StyleSheet.create({
     flex: 1,
     gap: 8,
   },
-  actionGlass: {
+  actionSurface: {
     height: 38,
+    borderRadius: 999,
+    backgroundColor: 'rgba(255,255,255,0.08)',
+    borderWidth: 1,
+    borderColor: colors.strokeGlass,
+    overflow: 'hidden',
   },
   actionBtnInner: {
     flex: 1,
@@ -774,9 +842,14 @@ const styles = StyleSheet.create({
     textTransform: 'uppercase',
     letterSpacing: 0.5,
   },
-  inputGlass: {
+  inputSurface: {
     minHeight: 46,
     justifyContent: 'center',
+    borderRadius: 23,
+    backgroundColor: 'rgba(255,255,255,0.075)',
+    borderWidth: 1,
+    borderColor: colors.strokeGlass,
+    overflow: 'hidden',
   },
   inputRow: {
     flexDirection: 'row',
@@ -811,11 +884,14 @@ const styles = StyleSheet.create({
     flexDirection: 'row',
     alignItems: 'center',
     justifyContent: 'space-between',
+    flexWrap: 'wrap',
+    gap: 6,
   },
   lyricsActions: {
     flexDirection: 'row',
     alignItems: 'center',
-    gap: 8,
+    gap: 6,
+    flexShrink: 0,
   },
   lyricsChip: {
     flexDirection: 'row',
@@ -832,9 +908,14 @@ const styles = StyleSheet.create({
     color: colors.text,
     fontWeight: '600',
   },
-  lyricsGlass: {
+  lyricsSurface: {
     minHeight: 140,
     padding: 12,
+    borderRadius: 22,
+    backgroundColor: 'rgba(255,255,255,0.075)',
+    borderWidth: 1,
+    borderColor: colors.strokeGlass,
+    overflow: 'hidden',
   },
   lyricsInput: {
     ...type.body,

@@ -7,6 +7,7 @@ export interface WoufyFXNative {
   destroy(id: string): void;
   load(id: string, uri: string): Promise<number>;
   loadAndPlay?(id: string, uri: string, seekTo: number): Promise<number>;
+  preloadFile?(uri: string): Promise<void>;
   play(id: string): Promise<void>;
   pause(id: string): void | Promise<void>;
   seek(id: string, seconds: number): Promise<void>;
@@ -23,7 +24,7 @@ export interface WoufyFXNative {
   setDjEq?(id: string, lowDb: number, midDb: number, highDb: number): void;
   setMashupStem?(id: string, vocalIsolate: number, beatIsolate: number): void;
   setSampling(id: string, on: boolean): void;
-  analyzeWindow(uri: string, start: number, len: number): Promise<{ energies: number[]; lows: number[]; sr: number; c: number; duration: number }>;
+  analyzeWindow(uri: string, start: number, len: number): Promise<{ energies: number[]; lows: number[]; midVoc?: number[]; sr: number; c: number; duration: number }>;
   recognizeSpeech(uri: string, locale: string): Promise<{ text: string; start: number; dur: number }[]>;
   hapticsSupported(): boolean;
   hapticsStart(): void;
