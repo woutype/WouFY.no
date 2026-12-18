@@ -5,7 +5,7 @@ import { configureAudioSession } from './audioService';
 import { volumeService } from './volumeService';
 import type { PlayerLike, PlayerStatus } from './playerLike';
 import { createFxPlayer, fxNativeAvailable, fxRemote, setRemoteHandler, WoufyFX } from './fxPlayer';
-import { SortOption, applySort, matchesQuery, normQuery } from './queueOrder';
+import { SortOption, applySort, canonicalArtistKey, matchesQuery, normQuery, splitArtists } from './queueOrder';
 import { statsService } from './statsService';
 import { resolveTrackUri } from './library';
 import { getFullArtwork, peekFullArtwork } from './artwork';
@@ -29,8 +29,16 @@ export interface EngineState {
   player: AudioPlayer | null;
   /** сортировка очереди (применяется к самой очереди) */
   sort: SortOption;
-  /** активен поиск: очередь = только найденные треки */
+  /** активен фильтр очереди */
   filtered: boolean;
+  /** фильтр очереди по конкретному артисту */
+  filterArtist: string | null;
+  /** фильтр очереди по конкретному альбому */
+  filterAlbum: string | null;
+  /** фильтр очереди: только с текстом */
+  onlyWithLyrics: boolean;
+  /** фильтр очереди: только с обложкой */
+  onlyWithArtwork: boolean;
   /** играющий сейчас трек не подходит под фильтр: он закреплён первым в очереди и в списке не показывается */
   pinned: boolean;
   /** очередь вручную переставлялась поверх активного фильтра/сортировки */
@@ -200,6 +208,8 @@ export class AudioEngine {
   private pendingNative = false;
   /** фильтры очереди */
   private query = '';
+  private filterArtist: string | null = null;
+  private filterAlbum: string | null = null;
   private sortMode: SortOption = 'default';
   private searchLyrics = false;
   private onlyWithLyrics = false;
@@ -234,6 +244,10 @@ export class AudioEngine {
       player: this.players[0],
       sort: 'default',
       filtered: false,
+      filterArtist: null,
+      filterAlbum: null,
+      onlyWithLyrics: false,
+      onlyWithArtwork: false,
       pinned: false,
       customReordered: false,
       upNextCount: 0,
@@ -469,10 +483,19 @@ export class AudioEngine {
     if (updated.length === 0) return;
     const map = new Map(updated.map((t) => [t.id, t]));
     this.library = this.library.map((t) => map.get(t.id) ?? t);
-    if ((this.query || this.sortMode !== 'default' || this.onlyWithLyrics || this.onlyWithArtwork) && !this.state.customReordered) {
+    if (
+      (this.query ||
+        this.filterArtist ||
+        this.filterAlbum ||
+        this.sortMode !== 'default' ||
+        this.onlyWithLyrics ||
+        this.onlyWithArtwork) &&
+      !this.state.customReordered
+    ) {
       // сортировка/поиск зависят от тегов: пока они дочитываются, очередь пересобирается
       const d = this.deriveQueue();
-      this.set({ queue: d.queue, index: d.index, pinned: d.pinned });
+      const applied = this.applyUpNextToDerived(d.queue, d.index);
+      this.set({ queue: applied.queue, index: applied.index, pinned: d.pinned, upNextCount: applied.upNextCount });
     } else {
       const queue = this.state.queue.map((t) => map.get(t.id) ?? t);
       this.set({ queue });
@@ -571,14 +594,28 @@ export class AudioEngine {
     }
     const q = this.query;
     if (q) list = list.filter((t) => matchesQuery(t, q, this.searchLyrics));
+    if (this.filterArtist) {
+      const targetKey = canonicalArtistKey(this.filterArtist);
+      list = list.filter((t) =>
+        splitArtists(t.artist).some((a) => canonicalArtistKey(a) === targetKey)
+      );
+    }
+    if (this.filterAlbum) {
+      const targetAlbum = this.filterAlbum.trim().toLowerCase();
+      list = list.filter((t) => (t.album || '').trim().toLowerCase() === targetAlbum);
+    }
     if (this.onlyWithLyrics) {
       list = list.filter((t) => Boolean(t.lyrics?.trim() || t.syncedLyrics?.length));
     }
     if (this.onlyWithArtwork) {
       list = list.filter((t) => Boolean(t.artworkUri));
     }
+    // Если фильтруем по конкретному альбому и пользователь не задал другую сортировку —
+    // треки альбома идут строго с 1-го до последнего (как в Spotify)
     if (isCustomSort) {
       list = applySort(list, this.sortMode);
+    } else if (this.filterAlbum) {
+      list = applySort(list, 'album');
     }
     let index = -1;
     let pinned = false;
@@ -743,36 +780,56 @@ export class AudioEngine {
     const q = [...this.state.queue];
     if (from < 0 || from >= q.length || to < 0 || to >= q.length || from === to) return;
     this.settleTransition();
+    const prevIndex = this.state.index;
+    const prevUpCount = this.upNextIds.length;
+    const wasUpNext =
+      prevIndex >= 0 &&
+      prevUpCount > 0 &&
+      from >= prevIndex + 1 &&
+      from <= prevIndex + prevUpCount;
+
     const [item] = q.splice(from, 1);
     q.splice(to, 0, item);
-    let index = this.state.index;
+    let index = prevIndex;
     if (from === index) index = to;
     else if (from < index && to >= index) index -= 1;
     else if (from > index && to <= index) index += 1;
 
+    let upNextCount = this.upNextIds.length;
+    if (prevUpCount > 0 && index >= 0) {
+      if (wasUpNext) {
+        const stayedInUpNext = to >= index + 1 && to <= index + prevUpCount;
+        const nextCount = stayedInUpNext ? prevUpCount : prevUpCount - 1;
+        this.upNextIds = q.slice(index + 1, index + 1 + nextCount).map((t) => t.id);
+      } else if (from !== prevIndex) {
+        const enteredUpNext = to >= index + 1 && to <= index + prevUpCount;
+        const nextCount = enteredUpNext ? prevUpCount + 1 : prevUpCount;
+        this.upNextIds = q.slice(index + 1, index + 1 + nextCount).map((t) => t.id);
+      }
+      upNextCount = this.syncUpNextState(q, index);
+    }
+
     const isFilteredOrSorted =
-      Boolean(this.query) || this.sortMode !== 'default' || this.searchLyrics || this.onlyWithLyrics || this.onlyWithArtwork;
+      Boolean(this.query) ||
+      Boolean(this.filterArtist) ||
+      Boolean(this.filterAlbum) ||
+      this.sortMode !== 'default' ||
+      this.searchLyrics ||
+      this.onlyWithLyrics ||
+      this.onlyWithArtwork;
     if (!isFilteredOrSorted) {
       const ids = q.map((t) => t.id);
       if (this.state.shuffle) this.shufflePerm = ids;
       else this.baseOrder = ids;
-    } else {
-      // Перестановка внутри отфильтрованного/отсортированного списка:
-      // также обновляем позиции этих треков в базовом порядке, сохраняя остальные треки на своих местах
-      const visibleIds = new Set(q.map((t) => t.id));
-      const newVisibleOrder = q.map((t) => t.id);
-      let vIdx = 0;
-      const updateOrder = (arr: string[]) =>
-        arr.map((id) => (visibleIds.has(id) ? newVisibleOrder[vIdx++] : id));
-      if (this.state.shuffle) this.shufflePerm = updateOrder(this.shufflePerm);
-      else {
-        vIdx = 0;
-        this.baseOrder = updateOrder(this.baseOrder);
-      }
     }
 
     this.prep = null;
-    this.set({ queue: q, index, customReordered: isFilteredOrSorted ? true : this.state.customReordered });
+    this.set({
+      queue: q,
+      index,
+      upNextCount,
+      customReordered: isFilteredOrSorted ? true : this.state.customReordered,
+    });
     setTimeout(() => this.persist(), 50);
     this.onTrackChange(this.currentTrack, this.upcoming());
   }
@@ -786,6 +843,33 @@ export class AudioEngine {
     const inQueue = new Set(queue.map((t) => t.id));
     this.upNextIds = this.upNextIds.filter((id) => id !== curId && inQueue.has(id));
     return this.upNextIds.length;
+  }
+
+  /** Вставляет сохранённые вручную «Следующими» треки прямо после текущего трека в пересобранной очереди */
+  private applyUpNextToDerived(
+    queue: TrackFile[],
+    index: number
+  ): { queue: TrackFile[]; index: number; upNextCount: number } {
+    const finalQueue = [...queue];
+    let finalIndex = index;
+    if (this.upNextIds.length > 0 && finalIndex >= 0) {
+      const byId = new Map(this.library.map((t) => [t.id, t]));
+      const curId = finalQueue[finalIndex]?.id;
+      const keepUpNext = this.upNextIds.filter((id) => id !== curId && byId.has(id));
+      if (keepUpNext.length > 0) {
+        const upSet = new Set(keepUpNext);
+        const filteredQ = finalQueue.filter((t) => !upSet.has(t.id));
+        const newCurIdx = filteredQ.findIndex((t) => t.id === curId);
+        if (newCurIdx >= 0) {
+          const upTracks = keepUpNext.map((id) => byId.get(id)!);
+          filteredQ.splice(newCurIdx + 1, 0, ...upTracks);
+          finalQueue.splice(0, finalQueue.length, ...filteredQ);
+          finalIndex = newCurIdx;
+        }
+      }
+    }
+    const upNextCount = this.syncUpNextState(finalQueue, finalIndex);
+    return { queue: finalQueue, index: finalIndex, upNextCount };
   }
 
   /** Добавляет любой трек библиотеки в конец блока «Поставлены следующими» (FIFO) — работает даже если в Треках открыт поиск */
@@ -820,7 +904,12 @@ export class AudioEngine {
 
     // Обновляем базовый порядок (если очередь не отфильтрована)
     const isFilteredOrSorted =
-      Boolean(this.query) || this.sortMode !== 'default' || this.onlyWithLyrics || this.onlyWithArtwork;
+      Boolean(this.query) ||
+      Boolean(this.filterArtist) ||
+      Boolean(this.filterAlbum) ||
+      this.sortMode !== 'default' ||
+      this.onlyWithLyrics ||
+      this.onlyWithArtwork;
     if (!isFilteredOrSorted) {
       const ids = q.map((t) => t.id);
       if (this.state.shuffle) this.shufflePerm = ids;
@@ -840,16 +929,29 @@ export class AudioEngine {
     return insertAt;
   }
 
-  /** Сбрасывает фильтр очереди и возвращает всю библиотеку без остановки текущего трека */
+  /** Сбрасывает фильтр и сортировку очереди, возвращая полную библиотеку без остановки текущего трека */
   clearQueueFilter() {
-    this.setFilter({ query: '', searchLyrics: false, onlyWithLyrics: false, onlyWithArtwork: false });
+    this.setFilter({
+      query: '',
+      artist: null,
+      album: null,
+      sort: 'default',
+      searchLyrics: false,
+      onlyWithLyrics: false,
+      onlyWithArtwork: false,
+    });
+  }
+
+  /** Сбрасывает ручную очередь («Поставлены следующими» и перетаскивания), не останавливая текущий трек */
+  resetQueue() {
+    this.resetCustomReorder();
   }
 
   /** Сбрасывает ручные перестановки треков и возвращает очередь к порядку текущего фильтра/сортировки */
   resetCustomReorder() {
     this.settleTransition();
-    const d = this.deriveQueue();
     this.upNextIds = [];
+    const d = this.deriveQueue();
     this.prep = null;
     this.set({
       queue: d.queue,
@@ -890,17 +992,20 @@ export class AudioEngine {
   }
 
   /**
-   * Поиск и сортировка очереди. Очередь пересобирается целиком: «следующий трек» — всегда следующий в том списке,
-   * который показан на экране. С включённым перемешиванием перемешиваются только найденные треки.
+   * Комбинируемые фильтры и сортировка Очереди (альбом + недавно добавленные + с текстом + с обложкой + артист).
    */
   setFilter(patch: {
     query?: string;
+    artist?: string | null;
+    album?: string | null;
     sort?: SortOption;
     searchLyrics?: boolean;
     onlyWithLyrics?: boolean;
     onlyWithArtwork?: boolean;
   }) {
     const nq = patch.query !== undefined ? normQuery(patch.query) : this.query;
+    const na = patch.artist !== undefined ? (patch.artist?.trim() || null) : this.filterArtist;
+    const nal = patch.album !== undefined ? (patch.album?.trim() || null) : this.filterAlbum;
     const ns = patch.sort ?? this.sortMode;
     const nsl = patch.searchLyrics !== undefined ? patch.searchLyrics : this.searchLyrics;
     const nol = patch.onlyWithLyrics !== undefined ? patch.onlyWithLyrics : this.onlyWithLyrics;
@@ -909,6 +1014,8 @@ export class AudioEngine {
     if (
       !isSortExplicit &&
       nq === this.query &&
+      na === this.filterArtist &&
+      nal === this.filterAlbum &&
       ns === this.sortMode &&
       nsl === this.searchLyrics &&
       nol === this.onlyWithLyrics &&
@@ -919,28 +1026,52 @@ export class AudioEngine {
     }
     this.settleTransition();
     this.query = nq;
+    this.filterArtist = na;
+    this.filterAlbum = nal;
     this.sortMode = ns;
     this.searchLyrics = nsl;
     this.onlyWithLyrics = nol;
     this.onlyWithArtwork = noa;
-    // При явном выборе режима сортировки (не default) отключаем shuffle
-    const shuffle = ns !== 'default' ? false : this.state.shuffle;
+    // При явном выборе режима сортировки (не default) или фильтра альбома отключаем shuffle
+    const shuffle = ns !== 'default' || Boolean(nal) ? false : this.state.shuffle;
     const d = this.deriveQueue(undefined, shuffle);
-    const upNextCount = this.syncUpNextState(d.queue, d.index);
+
+    // Сохраняем вручную поставленные «Следующими» треки прямо после текущего
+    const applied = this.applyUpNextToDerived(d.queue, d.index);
+    const finalQueue = applied.queue;
+    d.index = applied.index;
+    const upNextCount = applied.upNextCount;
     const labelParts: string[] = [];
+    if (na) labelParts.push(na);
+    if (nal) labelParts.push(`Альбом: ${nal}`);
     if (patch.query?.trim()) labelParts.push(`«${patch.query.trim()}»`);
     else if (nq) labelParts.push(`«${nq}»`);
     if (nol) labelParts.push('с текстом');
     if (noa) labelParts.push('с обложкой');
+    if (ns !== 'default') {
+      const sortNames: Record<SortOption, string> = {
+        default: '',
+        recent: 'недавние',
+        title: 'А–Я',
+        artist: 'по артисту',
+        album: 'по альбому',
+      };
+      labelParts.push(sortNames[ns]);
+    }
     const activeFilterLabel = labelParts.length > 0 ? labelParts.join(' · ') : null;
+    const isFiltered = nq.length > 0 || Boolean(na) || Boolean(nal) || nol || noa || ns !== 'default';
     this.prep = null;
     this.set({
       shuffle,
-      queue: d.queue,
+      queue: finalQueue,
       index: d.index,
       pinned: d.pinned,
       sort: ns,
-      filtered: nq.length > 0 || nol || noa,
+      filtered: isFiltered,
+      filterArtist: na,
+      filterAlbum: nal,
+      onlyWithLyrics: nol,
+      onlyWithArtwork: noa,
       customReordered: false,
       upNextCount,
       activeFilterLabel,
@@ -985,24 +1116,61 @@ export class AudioEngine {
 
   /* ───────────── управление воспроизведением ───────────── */
 
+  /**
+   * Запускает выбранный трек, СОХРАНЯЯ текущую очередь и вручную поставленные «Следующими» треки.
+   * Если трека нет в отфильтрованной очереди, аккуратно вставляет его сразу после текущего, не сбрасывая очередь и фильтры.
+   */
   playTrack(trackOrId: TrackFile | string, seekTo?: number) {
     const id = typeof trackOrId === 'string' ? trackOrId : trackOrId.id;
-    const idx = this.state.queue.findIndex((t) => t.id === id);
-    if (idx >= 0) {
-      this.playIndex(idx, seekTo);
-    } else {
-      const libIdx = this.library.findIndex((t) => t.id === id);
-      if (libIdx >= 0) {
-        this.query = '';
-        this.searchLyrics = false;
-        this.onlyWithLyrics = false;
-        this.onlyWithArtwork = false;
-        const d = this.deriveQueue(id, this.state.shuffle);
-        const upNextCount = this.syncUpNextState(d.queue, d.index);
-        this.set({ queue: d.queue, index: d.index, filtered: false, pinned: d.pinned, customReordered: false, upNextCount, activeFilterLabel: null });
-        if (d.index >= 0) this.playIndex(d.index, seekTo);
+    const q = [...this.state.queue];
+    const existingIdx = q.findIndex((t) => t.id === id);
+
+    // Если есть вручную поставленные «Следующими» треки — сохраняем их сразу после нового играющего трека
+    const keepUpNext = this.upNextIds.filter((uid) => uid !== id);
+
+    if (existingIdx >= 0) {
+      if (keepUpNext.length > 0) {
+        const upSet = new Set(keepUpNext);
+        const upTracks = keepUpNext
+          .map((uid) => q.find((t) => t.id === uid) ?? this.library.find((t) => t.id === uid))
+          .filter((t): t is TrackFile => Boolean(t));
+        const stripped = q.filter((t) => !upSet.has(t.id));
+        const newIdx = stripped.findIndex((t) => t.id === id);
+        if (newIdx >= 0) {
+          stripped.splice(newIdx + 1, 0, ...upTracks);
+          this.upNextIds = keepUpNext;
+          this.set({ queue: stripped, upNextCount: keepUpNext.length });
+          this.playIndex(newIdx, seekTo);
+          return;
+        }
+      }
+      this.playIndex(existingIdx, seekTo);
+      return;
+    }
+
+    const libTrack = this.library.find((t) => t.id === id);
+    if (!libTrack) return;
+
+    // Вставляем выбранный трек в очередь сразу после текущего (или в начало), не ломая существующую очередь и фильтры
+    const insertAt = this.state.index >= 0 ? Math.min(this.state.index + 1, q.length) : 0;
+    q.splice(insertAt, 0, libTrack);
+    if (keepUpNext.length > 0) {
+      const upSet = new Set(keepUpNext);
+      const upTracks = keepUpNext
+        .map((uid) => q.find((t) => t.id === uid) ?? this.library.find((t) => t.id === uid))
+        .filter((t): t is TrackFile => Boolean(t));
+      const stripped = q.filter((t) => !upSet.has(t.id));
+      const newIdx = stripped.findIndex((t) => t.id === id);
+      if (newIdx >= 0) {
+        stripped.splice(newIdx + 1, 0, ...upTracks);
+        this.upNextIds = keepUpNext;
+        this.set({ queue: stripped, upNextCount: keepUpNext.length });
+        this.playIndex(newIdx, seekTo);
+        return;
       }
     }
+    this.set({ queue: q });
+    this.playIndex(insertAt, seekTo);
   }
 
   /** Воспроизведение треков из Топ-10: сначала играет выбранный трек, затем остальные из топа, затем обычная библиотека */
@@ -1022,6 +1190,8 @@ export class AudioEngine {
     this.shufflePerm = this.makeShufflePerm(selectedId);
     // сбрасываем поиск/сортировку ВНУТРИ движка, иначе deriveQueue пересортирует/отфильтрует очередь
     this.query = '';
+    this.filterArtist = null;
+    this.filterAlbum = null;
     this.sortMode = 'default';
     this.searchLyrics = false;
     this.onlyWithLyrics = false;
@@ -1029,7 +1199,21 @@ export class AudioEngine {
     const d = this.deriveQueue(selectedId, false);
     this.upNextIds = [];
     this.prep = null;
-    this.set({ queue: d.queue, index: d.index, sort: 'default', filtered: false, shuffle: false, pinned: d.pinned, customReordered: false, upNextCount: 0, activeFilterLabel: null });
+    this.set({
+      queue: d.queue,
+      index: d.index,
+      sort: 'default',
+      filtered: false,
+      filterArtist: null,
+      filterAlbum: null,
+      onlyWithLyrics: false,
+      onlyWithArtwork: false,
+      shuffle: false,
+      pinned: d.pinned,
+      customReordered: false,
+      upNextCount: 0,
+      activeFilterLabel: null,
+    });
     this.playIndex(d.index);
   }
 
@@ -1607,14 +1791,22 @@ export class AudioEngine {
     const nxt = this.state.queue[nextIdx];
     // В мэшапе всегда включаем подгон BPM, чтобы голос A и бит B жёстко совпадали по темпу
     const plan = planMix(this.tempoOf(cur), this.tempoOf(nxt), this.dj.bpmTransitionEnabled || isMashup, isMashup);
+    // Если для мэшапа найдено точное время дропа/вокала B — подстраиваем длительность склейки под него
+    const effectiveX =
+      isMashup && plan.mashupDurationSec !== undefined
+        ? Math.min(
+            plan.mashupDurationSec / Math.max(0.25, this.fxd.speed),
+            Math.max(8, Math.floor(dur * 0.48))
+          )
+        : X;
     const remaining = dur - pos;
     const avg = (plan.tempo ? plan.avgRateA : 1) * this.fxd.speed;
 
     // Ранняя предзагрузка: декодирование и установка на бит завершаются задолго до склейки
-    if (remaining <= PRELOAD_AHEAD_SEC + X * avg) this.ensurePrepared(nxt, plan);
+    if (remaining <= PRELOAD_AHEAD_SEC + effectiveX * avg) this.ensurePrepared(nxt, plan);
     else return;
 
-    const start = this.pickStart(plan, dur, pos, X);
+    const start = this.pickStart(plan, dur, pos, effectiveX);
     if (!start) {
       // слишком поздно для нормальной склейки — обычный переход в конце трека
       if (remaining < X * 0.6) this.mixBlockedFor = cur.id;
@@ -1765,9 +1957,9 @@ export class AudioEngine {
         const errSec = err * t.plan.periodB; // то же в секундах файла B
 
         // 1. Бесшумная точная подгонка перемоткой, пока B почти не слышен:
-        // до 3 итераций с измерением фактической задержки seek — к моменту выхода B на слышимую громкость ошибка < 6 мс
-        const seekWindowP = t.mashup ? 0.05 : 0.16;
-        if (t.seeks < 3 && p < seekWindowP && now - t.lastSeekAt > 180 && Math.abs(errSec) > 0.006 && Math.abs(errSec) < 0.35) {
+        // до 3 итераций с измерением фактической задержки seek — к моменту выхода B на слышимую громкость ошибка < 5 мс
+        const seekWindowP = t.mashup ? 0.08 : 0.20;
+        if (t.seeks < 3 && p < seekWindowP && now - t.lastSeekAt > 160 && Math.abs(errSec) > 0.005 && Math.abs(errSec) < 0.40) {
           t.seeks++;
           t.seeking = true;
           t.lastSeekAt = now;

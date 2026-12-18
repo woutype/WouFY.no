@@ -23,15 +23,16 @@ import { DEFAULT_DJ, DEFAULT_FX, DJSettings, FxSettings, TrackFile } from './src
 import { colors } from './src/theme';
 import { AmbientBackground } from './src/components/ui';
 import { NowPlayingCard } from './src/components/NowPlayingCard';
-import { QueueView } from './src/components/QueueView';
-import { UpcomingQueueView } from './src/components/UpcomingQueueView';
+import { QueueView, SortOption } from './src/components/QueueView';
+import { UpcomingQueueView, QueueFilterPatch } from './src/components/UpcomingQueueView';
 import { LyricsView } from './src/components/LyricsView';
 import { SheetMode, SheetPanel } from './src/components/SheetPanel';
 import { StatsView } from './src/components/StatsView';
 import { TagEditorModal } from './src/components/TagEditorModal';
+import { BpmModal } from './src/components/BpmModal';
 import { SettingsModal } from './src/components/SettingsModal';
 import { statsService } from './src/services/statsService';
-import { splitArtists } from './src/services/queueOrder';
+import { applySort, matchesQuery, normQuery, splitArtists } from './src/services/queueOrder';
 import { checkForUpdate, UpdateInfo } from './src/services/updateService';
 import { isInternetAccessEnabled, syncNetworkSettingsFromState } from './src/services/networkAccess';
 
@@ -46,13 +47,19 @@ function Root() {
   const [libCount, setLibCount] = useState(0);
   const [sheet, setSheet] = useState<SheetMode>('tracks');
   const [scrollToCurrentTrigger, setScrollToCurrentTrigger] = useState(0);
+  const [queueScrollTrigger, setQueueScrollTrigger] = useState(0);
   const [expanded, setExpanded] = useState(true);
+  // Поиск и фильтры вкладки «Треки» работают локально в каталоге и НИКОГДА не ломают текущую Очередь
   const [search, setSearch] = useState('');
+  const [tracksSort, setTracksSort] = useState<SortOption>('default');
   const [searchLyrics, setSearchLyrics] = useState(false);
   const [onlyWithLyrics, setOnlyWithLyrics] = useState(false);
   const [onlyWithArtwork, setOnlyWithArtwork] = useState(false);
   const [showSettings, setShowSettings] = useState(false);
   const [showTagEditor, setShowTagEditor] = useState(false);
+  const [tagEditorTrack, setTagEditorTrack] = useState<TrackFile | undefined>(undefined);
+  const [showBpmModal, setShowBpmModal] = useState(false);
+  const [bpmTrack, setBpmTrack] = useState<TrackFile | undefined>(undefined);
   const [dj, setDj] = useState<DJSettings>(DEFAULT_DJ);
   const [fx, setFxState] = useState<FxSettings>(DEFAULT_FX);
   const [hapticsOn, setHapticsOn] = useState(false);
@@ -78,6 +85,17 @@ function Root() {
   }, [sheet, expanded]);
 
   const allTracks = useMemo(() => engine.libraryOrder(), [engine, state.queue, libCount]);
+
+  // Отфильтрованный и отсортированный каталог вкладки «Треки» (независимо от Очереди!)
+  const catalogTracks = useMemo(() => {
+    let list = allTracks;
+    const nq = normQuery(search);
+    if (nq) list = list.filter((t) => matchesQuery(t, nq, searchLyrics));
+    if (onlyWithLyrics) list = list.filter((t) => Boolean(t.lyrics?.trim() || t.syncedLyrics?.length));
+    if (onlyWithArtwork) list = list.filter((t) => Boolean(t.artworkUri));
+    if (tracksSort !== 'default') list = applySort(list, tracksSort);
+    return list;
+  }, [allTracks, search, searchLyrics, onlyWithLyrics, onlyWithArtwork, tracksSort]);
 
   /* ───────── загрузка библиотеки ───────── */
   // Список файлов показывается МГНОВЕННО (по именам файлов); теги и обложки дочитываются в фоне пачками.
@@ -246,14 +264,7 @@ function Root() {
     musicHaptics.setEnabled(hapticsOn && state.isPlaying);
   }, [hapticsOn, state.isPlaying]);
 
-  // поиск и фильтры применяются к самой очереди (с небольшой задержкой, чтобы не пересобирать её на каждую букву)
-  useEffect(() => {
-    const t = setTimeout(
-      () => engine.setFilter({ query: search, searchLyrics, onlyWithLyrics, onlyWithArtwork }),
-      search ? 160 : 0
-    );
-    return () => clearTimeout(t);
-  }, [engine, search, searchLyrics, onlyWithLyrics, onlyWithArtwork]);
+  // (Поиск и фильтры вкладки «Треки» применяются локально к catalogTracks и не сбивают активную Очередь)
 
   const updateDj = useCallback((s: DJSettings) => {
     setDj(s);
@@ -304,6 +315,8 @@ function Root() {
       setExpanded(target === 1);
       if (target === 0 && sheet === 'tracks') {
         setScrollToCurrentTrigger((v) => v + 1);
+      } else if (target === 0 && sheet === 'queue') {
+        setQueueScrollTrigger((v) => v + 1);
       }
       Animated.spring(progress, {
         toValue: target,
@@ -334,44 +347,62 @@ function Root() {
       setSheet(mode);
       if (mode === 'tracks') {
         setScrollToCurrentTrigger((v) => v + 1);
+      } else if (mode === 'queue') {
+        setQueueScrollTrigger((v) => v + 1);
       }
       settle(0);
     },
     [settle]
   );
 
-  const handleClearFilter = useCallback(() => {
-    setSearch('');
-    setSearchLyrics(false);
-    setOnlyWithLyrics(false);
-    setOnlyWithArtwork(false);
+  const handleClearQueueFilter = useCallback(() => {
     engine.clearQueueFilter();
   }, [engine]);
 
+  const handleResetQueue = useCallback(() => {
+    engine.resetQueue();
+  }, [engine]);
+
+  const handleUpdateQueueFilter = useCallback(
+    (patch: QueueFilterPatch) => {
+      engine.setFilter(patch);
+    },
+    [engine]
+  );
+
   const onArtistPress = useCallback(
     (artist: string) => {
+      const applyArtistFilter = (picked: string) => {
+        engine.setFilter({ artist: picked, album: null });
+        openSheet('queue');
+      };
       const parts = splitArtists(artist);
       if (parts.length > 1) {
         Alert.alert(
           'Исполнители',
-          'Выберите исполнителя для фильтрации:',
+          'Выберите исполнителя для фильтра очереди:',
           [
             ...parts.map((p) => ({
               text: p,
-              onPress: () => {
-                setSearch(p);
-                openSheet('tracks');
-              },
+              onPress: () => applyArtistFilter(p),
             })),
             { text: 'Отмена', style: 'cancel' as const },
           ]
         );
       } else {
-        setSearch(artist);
-        openSheet('tracks');
+        applyArtistFilter(parts[0] || artist);
       }
     },
-    [openSheet]
+    [engine, openSheet]
+  );
+
+  const onAlbumPress = useCallback(
+    (albumName: string) => {
+      if (!albumName || albumName === 'Сингл') return;
+      engine.setFilter({ album: albumName, artist: null, sort: 'default' });
+      openSheet('queue');
+    },
+    [engine, openSheet]
   );
 
   const handleSaveTrack = useCallback(
@@ -498,45 +529,42 @@ function Root() {
 
   const editBpm = useCallback(() => {
     if (!track) return;
-    const apply = (txt?: string) => {
-      const v = parseFloat((txt ?? '').replace(',', '.'));
-      if (isFinite(v) && v >= 40 && v <= 240) {
-        bpmService.setManual(track.id, Math.round(v * 10) / 10);
-        bpmService.request(track, true);
-      }
-    };
-    if (Platform.OS === 'ios') {
-      Alert.prompt(
-        'BPM трека',
-        `${track.title}\nУкажите темп вручную. Он используется для подгона темпа при склейке.`,
-        [
-          { text: 'Сбросить', style: 'destructive', onPress: () => bpmService.setManual(track.id, null) },
-          { text: 'Отмена', style: 'cancel' },
-          { text: 'Сохранить', onPress: apply },
-        ],
-        'plain-text',
-        bpm ? String(Math.round(bpm)) : '',
-        'numeric'
-      );
-    } else {
-      const cur = bpm ? Math.round(bpm) : 120;
-      Alert.alert(
-        'BPM трека',
-        `${track.title}\nТекущий темп: ${bpm ? `${Math.round(bpm)} BPM` : 'Определяется автоматически'}`,
-        [
-          { text: 'Авто (Сброс)', style: 'destructive', onPress: () => bpmService.setManual(track.id, null) },
-          { text: `${Math.max(40, cur - 1)} BPM (-1)`, onPress: () => bpmService.setManual(track.id, Math.max(40, cur - 1)) },
-          { text: `${Math.min(240, cur + 1)} BPM (+1)`, onPress: () => bpmService.setManual(track.id, Math.min(240, cur + 1)) },
-        ],
-        { cancelable: true }
-      );
-    }
-  }, [track, bpm]);
+    setBpmTrack(track);
+    setShowBpmModal(true);
+  }, [track]);
 
-  const handleSortChange = useCallback((sort: Parameters<typeof engine.setFilter>[0]['sort']) => {
-    engine.setFilter({ sort });
-  }, [engine]);
-  const handleResetCustomReorder = useCallback(() => engine.resetCustomReorder(), [engine]);
+  const handleSaveBpm = useCallback(
+    (val: number) => {
+      const target = bpmTrack;
+      if (!target) return;
+      bpmService.setManual(target.id, val, target);
+      bpmService.request(target, true);
+    },
+    [bpmTrack]
+  );
+
+  const handleResetBpm = useCallback(() => {
+    const target = bpmTrack;
+    if (!target) return;
+    bpmService.setManual(target.id, null, target);
+    bpmService.request(target, true);
+  }, [bpmTrack]);
+
+  const handleCloseBpmModal = useCallback(() => {
+    setShowBpmModal(false);
+    setBpmTrack(undefined);
+  }, []);
+
+  const handleTracksSortChange = useCallback((sort: SortOption) => {
+    setTracksSort(sort);
+  }, []);
+  const handleResetTracksFilter = useCallback(() => {
+    setSearch('');
+    setTracksSort('default');
+    setSearchLyrics(false);
+    setOnlyWithLyrics(false);
+    setOnlyWithArtwork(false);
+  }, []);
   const handlePlayQueue = useCallback((i: number, t?: TrackFile) => (t ? engine.playTrack(t) : engine.playIndex(i)), [engine]);
   const handlePlayTrackWithSeek = useCallback((t: TrackFile, seekTime?: number) => engine.playTrack(t, seekTime), [engine]);
   const handleMoveQueue = useCallback((a: number, b: number) => engine.moveQueueItem(a, b), [engine]);
@@ -547,8 +575,15 @@ function Root() {
   const handlePlayTopTracks = useCallback((topTracks: TrackFile[], index: number) => engine.playTopTracks(topTracks, index), [engine]);
   const handleOpenSettings = useCallback(() => setShowSettings(true), []);
   const handleCloseSettings = useCallback(() => setShowSettings(false), []);
-  const handleOpenTagEditor = useCallback(() => setShowTagEditor(true), []);
-  const handleCloseTagEditor = useCallback(() => setShowTagEditor(false), []);
+  const handleOpenTagEditor = useCallback(() => {
+    if (!track) return;
+    setTagEditorTrack(track);
+    setShowTagEditor(true);
+  }, [track]);
+  const handleCloseTagEditor = useCallback(() => {
+    setShowTagEditor(false);
+    setTagEditorTrack(undefined);
+  }, []);
 
   const { sheetScale, sheetOpacity } = useMemo(
     () => ({
@@ -584,7 +619,10 @@ function Root() {
       >
         <SheetPanel
           mode={sheet}
-          onModeChange={setSheet}
+          onModeChange={(nextMode) => {
+            setSheet(nextMode);
+            if (nextMode === 'queue') setQueueScrollTrigger((v) => v + 1);
+          }}
           progress={progress}
           onSettle={settle}
           topInset={m.top}
@@ -592,24 +630,24 @@ function Root() {
           scrollEnabled={sheetScrollEnabled}
         >
           <QueueView
-            tracks={state.queue}
+            tracks={catalogTracks}
             allTracks={allTracks}
-            currentIndex={state.index}
+            currentIndex={-1}
             currentTrackId={engine.currentTrack?.id}
             isPlaying={state.isPlaying}
             searchQuery={search}
             onSearchChange={setSearch}
-            sortMode={state.sort}
-            onSortChange={handleSortChange}
+            sortMode={tracksSort}
+            onSortChange={handleTracksSortChange}
             searchLyrics={searchLyrics}
             onSearchLyricsChange={setSearchLyrics}
             onlyWithLyrics={onlyWithLyrics}
             onOnlyWithLyricsChange={setOnlyWithLyrics}
             onlyWithArtwork={onlyWithArtwork}
             onOnlyWithArtworkChange={setOnlyWithArtwork}
-            pinned={state.pinned}
-            customReordered={state.customReordered}
-            onResetCustomReorder={handleResetCustomReorder}
+            pinned={false}
+            customReordered={false}
+            onResetCustomReorder={handleResetTracksFilter}
             onPlay={handlePlayQueue}
             onPlayTrackWithSeek={handlePlayTrackWithSeek}
             onMove={handleMoveQueue}
@@ -622,17 +660,27 @@ function Root() {
           />
           <UpcomingQueueView
             queue={state.queue}
+            allTracks={allTracks}
             currentIndex={state.index}
             isPlaying={state.isPlaying}
             shuffle={state.shuffle}
             repeat={state.repeat}
             upNextCount={state.upNextCount}
+            customReordered={state.customReordered}
             activeFilterLabel={state.activeFilterLabel}
+            sortMode={state.sort}
+            filterArtist={state.filterArtist}
+            filterAlbum={state.filterAlbum}
+            onlyWithLyrics={state.onlyWithLyrics}
+            onlyWithArtwork={state.onlyWithArtwork}
+            onUpdateFilter={handleUpdateQueueFilter}
             onSelectTrack={handleSelectUpcoming}
             onEnqueueNext={handleEnqueueNext}
             onMove={handleMoveQueue}
-            onClearFilter={handleClearFilter}
+            onClearFilter={handleClearQueueFilter}
+            onResetQueue={handleResetQueue}
             onGestureActiveChange={handleGestureActiveChange}
+            scrollToCurrentTrigger={queueScrollTrigger}
             bottomPad={bottomPad}
           />
           <LyricsView
@@ -665,18 +713,29 @@ function Root() {
         onOpenSheet={openSheet}
         onOpenSettings={handleOpenSettings}
         onArtistPress={onArtistPress}
+        onAlbumPress={onAlbumPress}
         onEditBpm={editBpm}
         onEditTags={handleOpenTagEditor}
         onShareTrack={handleShareTrack}
-        onClearFilter={handleClearFilter}
+        onClearFilter={handleClearQueueFilter}
         bpm={bpm}
         bpmSource={bpmSource}
         hasUpdate={Boolean(updateInfo?.hasUpdate)}
       />
 
+      <BpmModal
+        visible={showBpmModal}
+        trackTitle={bpmTrack?.title}
+        currentBpm={bpmTrack ? bpmService.get(bpmTrack.id) : undefined}
+        bpmSource={bpmTrack ? bpmService.sourceOf(bpmTrack.id) : undefined}
+        onSave={handleSaveBpm}
+        onReset={handleResetBpm}
+        onClose={handleCloseBpmModal}
+      />
+
       <TagEditorModal
         visible={showTagEditor}
-        track={track}
+        track={tagEditorTrack}
         onSave={handleSaveTrack}
         onClose={handleCloseTagEditor}
       />

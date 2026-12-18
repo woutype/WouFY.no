@@ -74,9 +74,14 @@ export function applySort(list: TrackFile[], mode: SortOption): TrackFile[] {
 /** Нормализованный запрос поиска (пустая строка — фильтра нет) */
 export const normQuery = (q: string) => q.trim().toLowerCase();
 
+/** Канонический ключ имени артиста (без учёта регистра и лишних пробелов) */
+export function canonicalArtistKey(name: string): string {
+  return (name || '').trim().replace(/\s+/g, ' ').toLowerCase();
+}
+
 /**
  * Разбивает строку исполнителей на отдельных артистов (NEXTIME/mildix -> ['NEXTIME', 'mildix'])
- * Корректно обрабатывает слэши, запятые, &, feat., ft., vs., x.
+ * Корректно обрабатывает слэши, запятые, &, feat., ft., vs., x и убирает дубли по регистру.
  */
 export function splitArtists(artistString?: string): string[] {
   if (!artistString || !artistString.trim()) return [UNKNOWN_ARTIST];
@@ -85,9 +90,19 @@ export function splitArtists(artistString?: string): string[] {
 
   const parts = trimmed
     .split(/\s*(?:\/|\\|;|,|\bfeat\.?|\bft\.?|\bvs\.?|\bx\b|&)\s*/i)
-    .map((s) => s.trim())
+    .map((s) => s.trim().replace(/\s+/g, ' '))
     .filter((s) => s.length > 0);
-  return parts.length > 0 ? parts : [trimmed];
+  if (parts.length === 0) return [trimmed];
+
+  const seen = new Set<string>();
+  const unique: string[] = [];
+  for (const p of parts) {
+    const key = canonicalArtistKey(p);
+    if (!key || seen.has(key)) continue;
+    seen.add(key);
+    unique.push(p);
+  }
+  return unique.length > 0 ? unique : [trimmed];
 }
 
 export function matchesQuery(t: TrackFile, q: string, searchLyrics = false): boolean {

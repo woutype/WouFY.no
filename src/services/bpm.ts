@@ -6,6 +6,9 @@ import {
   EnvelopeBuilder,
   fitBeatGrid,
   fitGlobalPhase,
+  alignPhaseToKick,
+  detectIntroAndDrop,
+  onsetOf,
   preSmoothWindows,
   estimateBpmMulti,
   mixedOnset,
@@ -14,6 +17,7 @@ import {
   round3,
   HOP,
 } from './bpmAnalyzer';
+import { embedId3TagsAndCover } from './id3Writer';
 
 const WIN1_SEC = 20; // окно у начала трека: темп + фаза (нужна треку B — он входит с начала)
 const WIN2_SEC = 16; // дополнительные окна по всему треку для глобальной фазово-когерентной подгонки
@@ -28,7 +32,7 @@ const NATIVE = (() => {
   }
 })();
 /** версия алгоритма: результаты старых версий пересчитываются */
-const ALGO = 4;
+const ALGO = 5;
 
 type Listener = () => void;
 
@@ -134,17 +138,26 @@ class BpmService {
     return undefined;
   }
 
-  setManual(id: string, value: number | null) {
+  setManual(id: string, value: number | null, track?: TrackFile) {
     const bpm = { ...(getState().bpm ?? {}) };
     const prev = bpm[id];
     if (value === null) {
-      if (prev?.grid) bpm[id] = { value: prev.grid.bpm, source: 'auto', grid: prev.grid };
-      else delete bpm[id];
+      delete bpm[id];
+      this.failed.delete(id);
+      this.tags.delete(id);
+      if (track && track.extension === 'mp3') {
+        const resolvedUri = resolveTrackUri(track.uri || track.id);
+        embedId3TagsAndCover(resolvedUri, { bpm: undefined }).catch(() => {});
+      }
     } else {
       // Сохраняем старую сетку только если она согласуется с новым ручным BPM (<4%); иначе сбрасываем для пересчёта
       const keepGrid = prev?.grid && Math.abs(prev.grid.bpm - value) / value < 0.04 ? prev.grid : undefined;
       bpm[id] = { value, source: 'manual', grid: keepGrid } as BpmRecord;
       if (!keepGrid) this.failed.delete(id);
+      if (track && track.extension === 'mp3') {
+        const resolvedUri = resolveTrackUri(track.uri || track.id);
+        embedId3TagsAndCover(resolvedUri, { bpm: Math.round(value) }).catch(() => {});
+      }
     }
     patchState({ bpm });
     this.emit();
@@ -330,12 +343,15 @@ class BpmService {
             if (dur < 45) {
               starts.push({ start: 0, len: Math.max(10, dur - 1) });
             } else {
-              // 5 равномерных окон по треку (включая зону начала для B и зону конца для A)
-              for (const frac of [0.12, 0.30, 0.50, 0.70, 0.85]) {
+              // Интро (для точного старта/дропа трека B), центр (дропы/припевы) и аутро (для выхода трека A)
+              starts.push({ start: 0, len: Math.min(28, dur * 0.25) });
+              for (const frac of [0.25, 0.45, 0.65]) {
                 const st = Math.max(0, Math.min(dur - WIN2_SEC - 1, dur * frac));
-                const len = Math.min(frac === 0.30 ? WIN1_SEC : WIN2_SEC, dur - st - 1);
+                const len = Math.min(frac === 0.45 ? WIN1_SEC : WIN2_SEC, dur - st - 1);
                 if (len >= 8) starts.push({ start: st, len });
               }
+              const outroStart = Math.max(0, dur - 22);
+              if (dur - outroStart >= 8) starts.push({ start: outroStart, len: Math.min(20, dur - outroStart - 0.5) });
             }
           } else {
             const w1Start = dur > 90 ? Math.min(30, dur * 0.2) : 0;
@@ -468,12 +484,46 @@ class BpmService {
             }
           }
 
-          // ── 5. Финальная глобальная фаза строго для итогового BPM (исключает любой фазовый сдвиг после округления!) ──
+          // ── 5. Финальная глобальная фаза строго для итогового BPM + выравнивание по сильной доле (бочке) ──
           const finalBpm = round3(bpm);
-          const { phase } = fitGlobalPhase(smoothedWindows, finalBpm);
+          const { phase: rawPhase } = fitGlobalPhase(smoothedWindows, finalBpm);
+          const lowWindows: OnsetWindow[] = rawWindows.map((w, idx) => ({
+            onset: onsetOf(w.lows),
+            dt: HOP / w.sr,
+            c: w.c,
+            weight: onsetWindows[idx]?.weight ?? 1,
+          }));
+          const alignedPhase = alignPhaseToKick(lowWindows, finalBpm, rawPhase);
+
+          // Определяем первый уверенный бит и момент дропа/вокала в начале трека (для мэшап-склейки)
+          const introRaw = rawWindows.find((w) => w.c <= 2);
+          const introIdx = introRaw ? rawWindows.indexOf(introRaw) : -1;
+          const introInfo =
+            introRaw && introIdx >= 0
+              ? detectIntroAndDrop(
+                  introRaw.energies,
+                  onsetWindows[introIdx].onset,
+                  HOP / introRaw.sr,
+                  introRaw.c,
+                  finalBpm,
+                  alignedPhase
+                )
+              : {};
+
+          // Если у трека есть синхронизированный текст — точное время первой строчки вокала приоритетнее
+          const firstVocalLine = track.syncedLyrics?.find(
+            (l) => l.time >= 4 && l.time <= 48 && l.text.trim().length > 1 && !/^[\(\[]/.test(l.text.trim())
+          );
+          const dropSec = firstVocalLine ? round3(firstVocalLine.time) : introInfo.dropSec;
+
           finish({
             bpm: Math.round((manualBpm ?? finalBpm) * 100) / 100,
-            grid: { bpm: finalBpm, phase: round3(phase) },
+            grid: {
+              bpm: finalBpm,
+              phase: round3(alignedPhase),
+              firstBeatSec: introInfo.firstBeatSec,
+              dropSec,
+            },
           });
         } catch (e) {
           console.warn('[bpm] scout error', e);

@@ -13,6 +13,10 @@ import { DJSettings, FxSettings, NetworkSettings, RepeatMode, TrackFile } from '
 export interface BeatGridRecord {
   bpm: number;
   phase: number;
+  /** Время первого уверенного бита в начале трека (пропуск тишины/безбитового интро), сек */
+  firstBeatSec?: number;
+  /** Время начала дропа / первого вокала трека (для точного «бам»-перехода в мэшапе), сек */
+  dropSec?: number;
 }
 
 export interface BpmRecord {

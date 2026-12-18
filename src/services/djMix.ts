@@ -17,6 +17,10 @@ export interface BeatGrid {
   bpm: number;
   /** время любого бита в секундах от начала файла (по модулю периода) */
   phase: number;
+  /** первый уверенный бит в начале трека (пропуск тишины/интро), сек */
+  firstBeatSec?: number;
+  /** время дропа / начала вокала трека, сек */
+  dropSec?: number;
 }
 
 export interface TrackTempo {
@@ -43,9 +47,12 @@ export interface MixPlan {
   phaseB: number;
   /** позиция в треке B (сек), с которой он стартует — на своём бите */
   bStartPos: number;
+  /** оптимальная длительность мэшапа, чтобы «бам»-переход (85%) попал ровно на дроп / начало вокала B */
+  mashupDurationSec?: number;
 }
 
-const MAX_TEMPO_SHIFT = 1.35; // дальше «подгонять» бессмысленно: питч уезжает слишком сильно
+const MAX_TEMPO_SHIFT = 1.38; // дальше «подгонять» бессмысленно: питч уезжает слишком сильно
+const MAX_MASHUP_SHIFT = 1.45;
 
 export function planMix(a: TrackTempo, b: TrackTempo, tempoEnabled: boolean, mashup = false): MixPlan {
   const base: MixPlan = {
@@ -78,7 +85,8 @@ export function planMix(a: TrackTempo, b: TrackTempo, tempoEnabled: boolean, mas
   }
   const target = bpmB * best;
   const ratio = target / bpmA;
-  if (ratio > MAX_TEMPO_SHIFT || ratio < 1 / MAX_TEMPO_SHIFT) return base;
+  const maxShift = mashup ? MAX_MASHUP_SHIFT : MAX_TEMPO_SHIFT;
+  if (ratio > maxShift || ratio < 1 / maxShift) return base;
 
   const plan: MixPlan = {
     ...base,
@@ -96,7 +104,26 @@ export function planMix(a: TrackTempo, b: TrackTempo, tempoEnabled: boolean, mas
     plan.phaseA = mod(a.grid.phase, plan.periodA);
     plan.periodB = 60 / target;
     plan.phaseB = mod(b.grid.phase, plan.periodB);
-    plan.bStartPos = plan.phaseB;
+
+    // Для мэшапа: если в начале B есть тишина/безбитовое интро (>1.5с), стартуем с первого реального бита,
+    // чтобы бит B сразу плотно лёг под голос A.
+    const rawStart =
+      mashup && b.grid.firstBeatSec !== undefined && b.grid.firstBeatSec > 1.5 && b.grid.firstBeatSec < 25
+        ? b.grid.firstBeatSec
+        : plan.phaseB;
+    const kStart = Math.max(0, Math.round((rawStart - plan.phaseB) / plan.periodB));
+    plan.bStartPos = plan.phaseB + kStart * plan.periodB;
+
+    // Если известен дроп или начало вокала трека B — подбираем длительность мэшапа так,
+    // чтобы финальный «бам»-перелив (85% склейки) пришёлся ровно на начало вокала/дропа B.
+    if (mashup && b.grid.dropSec !== undefined) {
+      const spanToDrop = b.grid.dropSec - plan.bStartPos;
+      if (spanToDrop >= 6 && spanToDrop <= 48) {
+        // Средняя скорость B на первых 85% ≈ bpmA / targetBpm
+        const realSecToDrop = spanToDrop / Math.max(0.5, bpmA / target);
+        plan.mashupDurationSec = clamp(realSecToDrop / 0.85, 10, 58);
+      }
+    }
   }
   return plan;
 }

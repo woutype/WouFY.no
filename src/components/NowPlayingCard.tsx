@@ -25,6 +25,7 @@ interface Props {
   onOpenSheet: (mode: SheetMode) => void;
   onOpenSettings: () => void;
   onArtistPress: (artist: string) => void;
+  onAlbumPress?: (album: string) => void;
   onEditBpm: () => void;
   onEditTags?: () => void;
   onShareTrack?: () => void;
@@ -81,6 +82,7 @@ export const NowPlayingCard: React.FC<Props> = React.memo(({
   onOpenSheet,
   onOpenSettings,
   onArtistPress,
+  onAlbumPress,
   onEditBpm,
   onEditTags,
   onShareTrack,
@@ -207,9 +209,14 @@ export const NowPlayingCard: React.FC<Props> = React.memo(({
   const onSettleRef = useRef(onSettle);
   onSettleRef.current = onSettle;
   const miniDragMode = useRef<'none' | 'vertical' | 'horizontal'>('none');
+  const isSwipeAnimatingRef = useRef(false);
 
   useEffect(() => {
-    if (expanded || miniDragMode.current === 'none') {
+    if (expanded) {
+      isSwipeAnimatingRef.current = false;
+      miniSwipeX.setValue(0);
+      miniOpacityFade.setValue(1);
+    } else if (miniDragMode.current === 'none' && !isSwipeAnimatingRef.current) {
       miniSwipeX.setValue(0);
       miniOpacityFade.setValue(1);
     }
@@ -246,6 +253,7 @@ export const NowPlayingCard: React.FC<Props> = React.memo(({
       onPanResponderTerminationRequest: () => false,
       onPanResponderGrant: () => {
         miniDragMode.current = 'none';
+        isSwipeAnimatingRef.current = false;
         e.stopAnimation();
         miniSwipeX.stopAnimation();
         miniOpacityFade.stopAnimation();
@@ -295,6 +303,7 @@ export const NowPlayingCard: React.FC<Props> = React.memo(({
             const exitDist = isNext ? Math.min(g.dx - 35, -85) : Math.max(g.dx + 35, 85);
             const enterDist = isNext ? 80 : -80;
 
+            isSwipeAnimatingRef.current = true;
             Animated.parallel([
               Animated.timing(miniSwipeX, {
                 toValue: exitDist,
@@ -307,7 +316,11 @@ export const NowPlayingCard: React.FC<Props> = React.memo(({
                 duration: 85,
                 useNativeDriver: true,
               }),
-            ]).start(() => {
+            ]).start(({ finished }) => {
+              if (!finished) {
+                isSwipeAnimatingRef.current = false;
+                return;
+              }
               if (isNext) {
                 engineRef.current.next();
               } else {
@@ -329,7 +342,9 @@ export const NowPlayingCard: React.FC<Props> = React.memo(({
                   duration: 160,
                   useNativeDriver: true,
                 }),
-              ]).start();
+              ]).start(() => {
+                isSwipeAnimatingRef.current = false;
+              });
             });
           } else {
             Animated.parallel([
@@ -443,6 +458,7 @@ export const NowPlayingCard: React.FC<Props> = React.memo(({
           bpm={bpm}
           bpmSource={bpmSource}
           onArtistPress={onArtistPress}
+          onAlbumPress={onAlbumPress}
           onEditBpm={onEditBpm}
           onEditTags={onEditTags}
           onShareTrack={onShareTrack}

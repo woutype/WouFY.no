@@ -3,7 +3,13 @@ import { Image, StyleSheet, View } from 'react-native';
 import { Ionicons } from '@expo/vector-icons';
 import { colors } from '../theme';
 import { TrackFile } from '../types';
-import { getArtistAvatar, getCachedArtistAvatar, invalidateArtistAvatar } from '../services/artistAvatars';
+import {
+  getArtistAvatar,
+  getCachedArtistAvatar,
+  invalidateArtistAvatar,
+  isAvatarStale,
+  refreshArtistAvatarIfStale,
+} from '../services/artistAvatars';
 import { useNetworkSettings } from '../services/networkAccess';
 
 interface Props {
@@ -36,12 +42,19 @@ export const ArtistAvatar: React.FC<Props> = React.memo(({ artist, tracks, size 
     const cached = getCachedArtistAvatar(artist);
     if (cached) {
       setUri(cached);
-      // Если в кэше только remote URL (например из VERIFIED_ARTIST_AVATARS), тихо подкачаем и закэшируем локально
+      // Если в кэше только remote URL или с последнего обновления прошло > 12 часов — тихо обновляем в фоне
       if (cached.startsWith('http')) {
         getArtistAvatar(artist, tracksRef.current).then((local) => {
           if (active && local && local !== cached) {
             setFailed(false);
             setUri(local);
+          }
+        });
+      } else if (isAvatarStale(artist)) {
+        refreshArtistAvatarIfStale(artist, tracksRef.current).then((updated) => {
+          if (active && updated && updated !== cached) {
+            setFailed(false);
+            setUri(updated);
           }
         });
       }
@@ -52,9 +65,18 @@ export const ArtistAvatar: React.FC<Props> = React.memo(({ artist, tracks, size 
 
     setUri(null);
     getArtistAvatar(artist, tracksRef.current).then((res) => {
-      if (active && res) {
+      if (!active) return;
+      if (res) {
         setFailed(false);
         setUri(res);
+        if (isAvatarStale(artist)) {
+          refreshArtistAvatarIfStale(artist, tracksRef.current).then((updated) => {
+            if (active && updated && updated !== res) {
+              setFailed(false);
+              setUri(updated);
+            }
+          });
+        }
       }
     });
 
@@ -64,6 +86,12 @@ export const ArtistAvatar: React.FC<Props> = React.memo(({ artist, tracks, size 
   }, [artist, network.internetAccessEnabled]);
 
   const handleError = () => {
+    const latest = getCachedArtistAvatar(artist);
+    if (latest && latest !== uri) {
+      setFailed(false);
+      setUri(latest);
+      return;
+    }
     if (!retriedRef.current) {
       retriedRef.current = true;
       invalidateArtistAvatar(artist);

@@ -1,6 +1,6 @@
 import * as FileSystem from 'expo-file-system/legacy';
 import { DATA_DIR, ensureDataDir, normalizeTrackId, resolveDataDir } from './library';
-import { splitArtists, UNKNOWN_ARTIST } from './queueOrder';
+import { canonicalArtistKey, splitArtists, UNKNOWN_ARTIST } from './queueOrder';
 import { TrackFile } from '../types';
 
 export interface PlaySession {
@@ -364,29 +364,56 @@ class StatsService {
       .slice(0, limit);
   }
 
-  /** Топ-10 артистов за период с корректным разбиением дуэтов */
+  /** Топ-10 артистов за период с корректным разбиением дуэтов и объединением разного регистра */
   getTopArtists(period: StatsPeriod, limit = 10): ArtistStatsSummary[] {
     const list = this.filterSessions(period);
-    const map = new Map<string, { playCount: number; totalDuration: number; trackIds: Set<string> }>();
+    const map = new Map<
+      string,
+      { playCount: number; totalDuration: number; trackIds: Set<string>; variants: Map<string, number> }
+    >();
 
     for (const s of list) {
       const artists = splitArtists(s.artist);
+      const seenInSession = new Set<string>();
       for (const a of artists) {
         if (!a || a === UNKNOWN_ARTIST) continue;
-        let rec = map.get(a);
+        const key = canonicalArtistKey(a);
+        if (!key || seenInSession.has(key)) continue;
+        seenInSession.add(key);
+
+        let rec = map.get(key);
         if (!rec) {
-          rec = { playCount: 0, totalDuration: 0, trackIds: new Set() };
-          map.set(a, rec);
+          rec = { playCount: 0, totalDuration: 0, trackIds: new Set(), variants: new Map() };
+          map.set(key, rec);
         }
         rec.playCount += 1;
         rec.totalDuration += s.durationListened;
         rec.trackIds.add(s.trackId);
+        rec.variants.set(a, (rec.variants.get(a) ?? 0) + 1);
       }
     }
 
-    return Array.from(map.entries())
-      .map(([artist, data]) => ({
-        artist,
+    const pickDisplayName = (variants: Map<string, number>): string => {
+      let best = '';
+      let bestCount = -1;
+      let bestMixed = false;
+      for (const [name, count] of variants.entries()) {
+        const isMixed = name !== name.toUpperCase() && name !== name.toLowerCase();
+        if (
+          count > bestCount ||
+          (count === bestCount && isMixed && !bestMixed)
+        ) {
+          best = name;
+          bestCount = count;
+          bestMixed = isMixed;
+        }
+      }
+      return best;
+    };
+
+    return Array.from(map.values())
+      .map((data) => ({
+        artist: pickDisplayName(data.variants),
         playCount: data.playCount,
         totalDuration: data.totalDuration,
         trackCount: data.trackIds.size,
@@ -407,15 +434,15 @@ class StatsService {
 
   /** Сброс статистики по артисту (удаление всех его прослушиваний из Топ-10) */
   resetArtistStats(artistName: string) {
-    const target = artistName.trim().toLowerCase();
+    const target = canonicalArtistKey(artistName);
     if (this.currentPlayStart) {
-      const curArtists = splitArtists(this.currentPlayStart.track.artist).map((a) => a.trim().toLowerCase());
+      const curArtists = splitArtists(this.currentPlayStart.track.artist).map((a) => canonicalArtistKey(a));
       if (curArtists.includes(target)) {
         this.currentPlayStart = null;
       }
     }
     this.sessions = this.sessions.filter((s) => {
-      const artists = splitArtists(s.artist).map((a) => a.trim().toLowerCase());
+      const artists = splitArtists(s.artist).map((a) => canonicalArtistKey(a));
       return !artists.includes(target);
     });
     this.notify();

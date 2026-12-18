@@ -13,6 +13,7 @@ interface Props {
   bpm?: number;
   bpmSource?: 'manual' | 'tag' | 'auto';
   onArtistPress: (artist: string) => void;
+  onAlbumPress?: (album: string) => void;
   onEditBpm: () => void;
   onEditTags?: () => void;
   onShareTrack?: () => void;
@@ -63,6 +64,7 @@ export const PlayerControls: React.FC<Props> = ({
   bpm,
   bpmSource,
   onArtistPress,
+  onAlbumPress,
   onEditBpm,
   onEditTags,
   onShareTrack,
@@ -89,16 +91,33 @@ export const PlayerControls: React.FC<Props> = ({
           <Text style={styles.title} numberOfLines={1}>
             {track?.title ?? 'Нет треков'}
           </Text>
-          <PressableScale
-            haptic="light"
-            scaleTo={0.97}
-            onPress={() => track?.artist && onArtistPress(track.artist)}
-            style={{ alignSelf: 'flex-start' }}
-          >
-            <Text style={styles.artist} numberOfLines={1}>
-              {track?.artist ?? 'Положите музыку в папку Music'}
-            </Text>
-          </PressableScale>
+          <View style={styles.metaRow}>
+            <PressableScale
+              haptic="light"
+              scaleTo={0.97}
+              onPress={() => track?.artist && onArtistPress(track.artist)}
+              style={styles.metaBtn}
+            >
+              <Text style={styles.artist} numberOfLines={1}>
+                {track?.artist ?? 'Положите музыку в папку Music'}
+              </Text>
+            </PressableScale>
+            {track?.album && track.album !== 'Сингл' ? (
+              <>
+                <View style={styles.metaDot} />
+                <PressableScale
+                  haptic="light"
+                  scaleTo={0.97}
+                  onPress={() => onAlbumPress?.(track.album!)}
+                  style={styles.metaBtn}
+                >
+                  <Text style={styles.album} numberOfLines={1}>
+                    {track.album}
+                  </Text>
+                </PressableScale>
+              </>
+            ) : null}
+          </View>
         </View>
 
         {track && (
@@ -182,7 +201,11 @@ const styles = StyleSheet.create({
   chipGroup: { flexDirection: 'row', alignItems: 'center', gap: 8 },
   editChip: { width: 28, height: 28, alignItems: 'center', justifyContent: 'center' },
   title: { ...type.largeTitle, fontSize: 28, color: colors.text },
-  artist: { ...type.headline, color: colors.text2, marginTop: 2 },
+  metaRow: { flexDirection: 'row', alignItems: 'center', marginTop: 2, gap: 7, overflow: 'hidden' },
+  metaBtn: { flexShrink: 1 },
+  artist: { ...type.headline, color: colors.text2 },
+  metaDot: { width: 5, height: 5, borderRadius: 2.5, backgroundColor: colors.text2, opacity: 0.9, flexShrink: 0 },
+  album: { ...type.headline, color: colors.text2, opacity: 0.88 },
   bpmChip: { height: 28 },
   bpmInner: { flex: 1, flexDirection: 'row', alignItems: 'center', paddingHorizontal: 10, gap: 5 },
   bpmText: { ...type.mono, color: colors.text, fontWeight: '700' },

@@ -26,7 +26,9 @@ import { colors, type } from '../theme';
 import { CoverArt, Glass, PressableScale } from './ui';
 import { downloadCoverToCache, OnlineCoverResult, searchOnlineCovers } from '../services/onlineArtwork';
 import { splitArtists } from '../services/queueOrder';
-import { parseLrc, saveLrc } from '../services/lyrics';
+import { fetchOnlineLyrics, parseLrc, saveLrc } from '../services/lyrics';
+import { embedId3TagsAndCover, Id3TagInput } from '../services/id3Writer';
+import { resolveTrackUri } from '../services/library';
 import { WoufyFX } from '../services/fxPlayer';
 import * as FileSystem from 'expo-file-system/legacy';
 import { DATA_DIR } from '../services/library';
@@ -37,6 +39,18 @@ interface Props {
   track?: TrackFile;
   onSave: (updated: TrackFile) => void;
   onClose: () => void;
+}
+
+function formatSyncedToLrc(lines: { time: number; text: string }[]): string {
+  return lines
+    .map((l) => {
+      const totalSec = Math.max(0, l.time);
+      const mins = Math.floor(totalSec / 60);
+      const secs = Math.floor(totalSec % 60);
+      const cs = Math.floor((totalSec - Math.floor(totalSec)) * 100);
+      return `[${String(mins).padStart(2, '0')}:${String(secs).padStart(2, '0')}.${String(cs).padStart(2, '0')}]${l.text}`;
+    })
+    .join('\n');
 }
 
 export const TagEditorModal: React.FC<Props> = React.memo(({ visible, track, onSave, onClose }) => {
@@ -50,6 +64,7 @@ export const TagEditorModal: React.FC<Props> = React.memo(({ visible, track, onS
   const [genre, setGenre] = useState('');
   const [trackNumber, setTrackNumber] = useState('');
   const [lyrics, setLyrics] = useState('');
+  const [lyricsDirty, setLyricsDirty] = useState(false);
   const [artworkUri, setArtworkUri] = useState<string | undefined>(undefined);
 
   const [searching, setSearching] = useState(false);
@@ -68,7 +83,13 @@ export const TagEditorModal: React.FC<Props> = React.memo(({ visible, track, onS
       setYear(track.year ? String(track.year) : '');
       setGenre(track.genre || '');
       setTrackNumber(track.trackNumber ? String(track.trackNumber) : '');
-      setLyrics(track.lyrics || '');
+      const initialLyrics = track.lyrics?.trim()
+        ? track.lyrics
+        : track.syncedLyrics && track.syncedLyrics.length > 0
+        ? formatSyncedToLrc(track.syncedLyrics)
+        : '';
+      setLyrics(initialLyrics);
+      setLyricsDirty(false);
       setArtworkUri(track.artworkUri);
       setOnlineCovers([]);
       setSearchError(null);
@@ -188,27 +209,40 @@ export const TagEditorModal: React.FC<Props> = React.memo(({ visible, track, onS
     Linking.openURL(url).catch(() => {});
   };
 
-  // Автоматический поиск текста в LRCLIB
+  // Автоматический поиск текста в LRCLIB (с умной очисткой названия, скорингом и тайм-кодами)
   const handleFetchOnlineLyrics = async () => {
-    if (!title || !artist) {
+    if (!title && !artist) {
       Alert.alert('Текст', 'Укажите название и артиста для поиска текста.');
       return;
     }
     setFetchingLyrics(true);
     try {
       Haptics.selectionAsync();
-      const query = `artist_name=${encodeURIComponent(artist)}&track_name=${encodeURIComponent(title)}`;
-      const res = await fetch(`https://lrclib.net/api/get?${query}`);
-      if (res.ok) {
-        const data = await res.json();
-        const found = data.syncedLyrics || data.plainLyrics;
-        if (found) {
-          LayoutAnimation.configureNext(LayoutAnimation.Presets.easeInEaseOut);
-          setLyrics(found);
-          Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success);
-          Alert.alert('Успех', 'Текст песни найден и вставлен в редактор!');
-          return;
-        }
+      const probe: TrackFile = track
+        ? { ...track, title: title.trim() || track.title, artist: artist.trim() || track.artist, album: album.trim() || track.album }
+        : {
+            id: 'probe',
+            uri: '',
+            filename: '',
+            title: title.trim(),
+            artist: artist.trim(),
+            album: album.trim() || undefined,
+            extension: 'mp3',
+          };
+      const online = await fetchOnlineLyrics(probe, 0);
+      const found = online?.synced || online?.plain;
+      if (found) {
+        LayoutAnimation.configureNext(LayoutAnimation.Presets.easeInEaseOut);
+        setLyrics(found);
+        setLyricsDirty(true);
+        Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success);
+        Alert.alert(
+          'Успех',
+          online?.synced
+            ? 'Найден текст с тайм-кодами! Нажмите «Сохранить», чтобы записать его в MP3.'
+            : 'Текст песни найден! Нажмите «Сохранить», чтобы записать его в MP3.'
+        );
+        return;
       }
       Alert.alert('Не найдено', 'Текст не найден в базе LRCLIB. Вы можете открыть Genius или вставить вручную.');
     } catch {
@@ -226,6 +260,14 @@ export const TagEditorModal: React.FC<Props> = React.memo(({ visible, track, onS
     const parsedTrackNo = parseInt(trackNumber.trim(), 10);
     const trimmedLyrics = lyrics.trim() || undefined;
     const parsedLines = trimmedLyrics ? parseLrc(trimmedLyrics) : null;
+    const nextSyncedLyrics = lyricsDirty
+      ? parsedLines
+        ? parsedLines.map((l) => ({ time: l.time, text: l.text }))
+        : undefined
+      : parsedLines
+      ? parsedLines.map((l) => ({ time: l.time, text: l.text }))
+      : track.syncedLyrics;
+    const nextLyrics = lyricsDirty ? trimmedLyrics : trimmedLyrics ?? track.lyrics;
 
     const updated: TrackFile = {
       ...track,
@@ -238,15 +280,35 @@ export const TagEditorModal: React.FC<Props> = React.memo(({ visible, track, onS
       artworkUri,
       thumbDone: true,
       tagged: true,
-      lyrics: trimmedLyrics,
-      syncedLyrics: parsedLines ? parsedLines.map((l) => ({ time: l.time, text: l.text })) : undefined,
+      lyrics: nextLyrics,
+      syncedLyrics: nextSyncedLyrics,
     };
 
     invalidateLyricsCache(updated.id);
 
-    // Если введен текст с таймингами, также сохраняем в кэш текстов для синхронизации с LyricsView
-    if (parsedLines && parsedLines.length > 0) {
-      saveLrc(updated, parsedLines).catch(() => {});
+    // Если введен текст с таймингами, сохраняем в кэш текстов (без повторной записи в MP3 — запишем всё одним проходом ниже)
+    if (lyricsDirty && parsedLines && parsedLines.length > 0) {
+      saveLrc(updated, parsedLines, false).catch(() => {});
+    }
+
+    // Вшиваем все изменённые теги, текст и обложку прямо в MP3-файл на диске
+    if (updated.extension === 'mp3') {
+      const resolvedUri = resolveTrackUri(updated.uri || updated.id);
+      const id3Payload: Id3TagInput = {
+        title: updated.title,
+        artist: updated.artist,
+        album: updated.album,
+        year: updated.year,
+        genre: updated.genre,
+        trackNumber: updated.trackNumber,
+        removeCover: !artworkUri && Boolean(track.artworkUri),
+        ...(lyricsDirty ? { lyrics: updated.lyrics, syncedLyrics: updated.syncedLyrics } : {}),
+      };
+      embedId3TagsAndCover(
+        resolvedUri,
+        id3Payload,
+        artworkUri && artworkUri !== track.artworkUri ? artworkUri : undefined
+      ).catch(() => {});
     }
 
     Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success);
@@ -514,7 +576,14 @@ export const TagEditorModal: React.FC<Props> = React.memo(({ visible, track, onS
                         </View>
                       </PressableScale>
                       {lyrics.length > 0 && (
-                        <PressableScale onPress={() => setLyrics('')} scaleTo={0.92} hitSlop={8}>
+                        <PressableScale
+                          onPress={() => {
+                            setLyrics('');
+                            setLyricsDirty(true);
+                          }}
+                          scaleTo={0.92}
+                          hitSlop={8}
+                        >
                           <View style={styles.lyricsChip}>
                             <Ionicons name="trash-outline" size={12} color={colors.text3} />
                           </View>
@@ -526,7 +595,10 @@ export const TagEditorModal: React.FC<Props> = React.memo(({ visible, track, onS
                     <TextInput
                       style={styles.lyricsInput}
                       value={lyrics}
-                      onChangeText={setLyrics}
+                      onChangeText={(txt) => {
+                        setLyrics(txt);
+                        setLyricsDirty(true);
+                      }}
                       placeholder="Вставьте слова песни или скопируйте из Genius/LRC…"
                       placeholderTextColor={colors.text3}
                       multiline

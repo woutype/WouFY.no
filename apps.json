@@ -16,6 +16,14 @@
       "tintColor": "1ED760",
       "versions": [
         {
+          "version": "1.5.0",
+          "date": "2026-12-18",
+          "downloadURL": "https://github.com/woutype/WouFY.no/releases/download/v1.5.0/woufy.ipa",
+          "apkDownloadURL": "https://github.com/woutype/WouFY.no/releases/download/v1.5.0/woufy.apk",
+          "localizedDescription": "Разделены «Треки» и «Очередь» без конфликтов: комбинируемые фильтры очереди, история «Ранее в очереди», кнопки «Сбросить фильтр» и «Сбросить очередь», порядок треков альбома 1→N; кликабельный «Артист • Альбом» на главном плеере; автосохранение текстов с тайм-кодами и тегов прямо в MP3; точный BPM (бочка/интро/дроп), Tap Tempo («Натапать») и умный мэшап по дропу/вокалу; автообновление аватарок артистов раз в 12ч; объединение артистов с разным регистром; полностью нативные плавные анимации и 14 QA-исправлений.",
+          "size": 12620000
+        },
+        {
           "version": "1.4.6",
           "date": "2026-12-12",
           "downloadURL": "https://github.com/woutype/WouFY.no/releases/download/v1.4.6/woufy.ipa",

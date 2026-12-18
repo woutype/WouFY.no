@@ -389,4 +389,135 @@ export function fitGlobalPhase(windows: OnsetWindow[] | SmoothedWindow[], bpm: n
   return { phase: bestPh, score: bestScore };
 }
 
+/**
+ * Уточнение сильной доли (бочки vs снейр/слабая доля):
+ * сравнивает энергию низов (<160 Гц) на фазе `phase` и на сдвинутой на полтакта `phase + period / 2`.
+ * Исключает ситуацию, когда один трек привязался к бочке, а второй — к снейру (рассинхрон на полбита).
+ */
+export function alignPhaseToKick(
+  lowWindows: OnsetWindow[],
+  bpm: number,
+  phase: number
+): number {
+  const period = 60 / bpm;
+  if (lowWindows.length === 0 || !Number.isFinite(period) || period <= 0) return phase;
+
+  const evalKick = (ph: number): number => {
+    let sum = 0;
+    let totalW = 0;
+    for (const w of lowWindows) {
+      const n = w.onset.length;
+      if (n < 32) continue;
+      const k0 = Math.ceil((w.c - ph) / period);
+      const tEnd = w.c + (n - 1) * w.dt;
+      let s = 0;
+      let cnt = 0;
+      for (let t = ph + k0 * period; t < tEnd; t += period) {
+        const idx = Math.round((t - w.c) / w.dt);
+        if (idx < 0 || idx >= n) continue;
+        // Берём максимум в ±1 хопе вокруг сетки (учитывает атаку бочки)
+        const v = Math.max(
+          w.onset[idx],
+          idx > 0 ? w.onset[idx - 1] * 0.85 : 0,
+          idx + 1 < n ? w.onset[idx + 1] * 0.85 : 0
+        );
+        s += v;
+        cnt++;
+      }
+      if (cnt >= 4) {
+        const wt = w.weight ?? 1;
+        sum += (s / cnt) * wt;
+        totalW += wt;
+      }
+    }
+    return totalW > 0 ? sum / totalW : 0;
+  };
+
+  const s0 = evalKick(phase);
+  const shifted = (phase + period * 0.5) % period;
+  const sHalf = evalKick(shifted);
+  return sHalf > s0 * 1.12 ? shifted : phase;
+}
+
+/**
+ * По начальному окну трека определяет:
+ *  • firstBeatSec — первый бит по сетке, где реально вступают ударные (пропуск тишины/пустого интро);
+ *  • dropSec — момент резкого вступления дропа/основной партии после вступления.
+ */
+export function detectIntroAndDrop(
+  introEnergies: number[],
+  introOnset: Float32Array,
+  dt: number,
+  c: number,
+  bpm: number,
+  phase: number
+): { firstBeatSec?: number; dropSec?: number } {
+  const n = introOnset.length;
+  if (n < 64 || !Number.isFinite(bpm) || bpm < 40) return {};
+
+  const period = 60 / bpm;
+  const beats: { t: number; onset: number; energy: number }[] = [];
+  const k0 = Math.ceil((c - phase) / period);
+  const tEnd = c + (n - 1) * dt;
+
+  for (let t = phase + k0 * period; t < tEnd; t += period) {
+    const idx = Math.round((t - c) / dt);
+    if (idx < 0 || idx >= n) continue;
+    const oVal = Math.max(
+      introOnset[idx],
+      idx > 0 ? introOnset[idx - 1] * 0.85 : 0,
+      idx + 1 < n ? introOnset[idx + 1] * 0.85 : 0
+    );
+    const eLo = Math.max(0, idx - 2);
+    const eHi = Math.min(introEnergies.length, idx + 6);
+    let eSum = 0;
+    for (let j = eLo; j < eHi; j++) eSum += introEnergies[j];
+    const eAvg = eHi > eLo ? eSum / (eHi - eLo) : 0;
+    beats.push({ t, onset: oVal, energy: eAvg });
+  }
+  if (beats.length < 8) return {};
+
+  const sortedO = beats.map((b) => b.onset).sort((a, b) => a - b);
+  const refOnset = sortedO[Math.floor(sortedO.length * 0.7)] || 1;
+  const sortedE = beats.map((b) => b.energy).sort((a, b) => a - b);
+  const refEnergy = sortedE[Math.floor(sortedE.length * 0.7)] || 1e-6;
+
+  // Первый бит, где 2 удара подряд имеют выраженную перкуссию и энергию
+  let firstBeatSec: number | undefined;
+  for (let i = 0; i < beats.length - 1; i++) {
+    if (
+      beats[i].onset >= refOnset * 0.42 &&
+      beats[i].energy >= refEnergy * 0.18 &&
+      beats[i + 1].onset >= refOnset * 0.3
+    ) {
+      firstBeatSec = beats[i].t;
+      break;
+    }
+  }
+
+  // Поиск дропа: наибольший устойчивый скачок средней энергии (4 бита после vs 4 бита до) в пределах 4..32 сек
+  let bestDropSec: number | undefined;
+  let bestRatio = 1.45;
+  for (let i = 4; i <= beats.length - 4; i++) {
+    if (beats[i].t < 4 || beats[i].t > 32) continue;
+    let before = 0;
+    let after = 0;
+    for (let k = 1; k <= 4; k++) before += beats[i - k].energy;
+    for (let k = 0; k < 4; k++) after += beats[i + k].energy;
+    before /= 4;
+    after /= 4;
+    if (after < refEnergy * 0.55) continue;
+    const ratio = after / Math.max(before, refEnergy * 0.08);
+    if (ratio > bestRatio) {
+      bestRatio = ratio;
+      bestDropSec = beats[i].t;
+    }
+  }
+
+  return {
+    firstBeatSec: firstBeatSec !== undefined ? round3(firstBeatSec) : undefined,
+    dropSec: bestDropSec !== undefined ? round3(bestDropSec) : undefined,
+  };
+}
+
 export const round3 = (v: number) => Math.round(v * 1000) / 1000;

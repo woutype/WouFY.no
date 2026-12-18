@@ -124,7 +124,6 @@ const QueueRow = React.memo(function QueueRow(p: RowProps) {
 
   const swipeX = useRef(new Animated.Value(0)).current;
   const swipeProg = useRef(new Animated.Value(0)).current;
-  const rowHeight = useRef(new Animated.Value(ROW_H)).current;
   const rowOpacity = useRef(new Animated.Value(1)).current;
   const swiping = useRef(false);
   const triggeredHaptic = useRef(false);
@@ -180,49 +179,30 @@ const QueueRow = React.memo(function QueueRow(p: RowProps) {
           const tr = cb.current.track;
           Animated.parallel([
             Animated.timing(swipeX, {
-              toValue: -420,
-              duration: 170,
+              toValue: -360,
+              duration: 165,
               easing: Easing.in(Easing.cubic),
               useNativeDriver: true,
             }),
             Animated.timing(swipeProg, {
               toValue: 0,
-              duration: 140,
+              duration: 130,
+              useNativeDriver: true,
+            }),
+            Animated.timing(rowOpacity, {
+              toValue: 0.25,
+              duration: 150,
               useNativeDriver: true,
             }),
           ]).start(() => {
-            Animated.parallel([
-              Animated.timing(rowHeight, {
-                toValue: 0,
-                duration: 160,
-                easing: Easing.out(Easing.cubic),
-                useNativeDriver: false,
-              }),
-              Animated.timing(rowOpacity, {
-                toValue: 0,
-                duration: 120,
-                useNativeDriver: false,
-              }),
-            ]).start(() => {
-              swipeX.setValue(0);
-              cb.current.onPlayNextSwipe(idx, tr);
-              requestAnimationFrame(() => {
-                Animated.parallel([
-                  Animated.timing(rowHeight, {
-                    toValue: ROW_H,
-                    duration: 240,
-                    easing: Easing.out(Easing.cubic),
-                    useNativeDriver: false,
-                  }),
-                  Animated.timing(rowOpacity, {
-                    toValue: 1,
-                    duration: 220,
-                    easing: Easing.out(Easing.cubic),
-                    useNativeDriver: false,
-                  }),
-                ]).start();
-              });
-            });
+            cb.current.onPlayNextSwipe(idx, tr);
+            swipeX.setValue(0);
+            Animated.timing(rowOpacity, {
+              toValue: 1,
+              duration: 200,
+              easing: Easing.out(Easing.cubic),
+              useNativeDriver: true,
+            }).start();
           });
         } else {
           resetSwipe();
@@ -273,7 +253,7 @@ const QueueRow = React.memo(function QueueRow(p: RowProps) {
   });
 
   return (
-    <Animated.View style={[styles.row, { height: rowHeight, opacity: rowOpacity, overflow: 'hidden' }]}>
+    <Animated.View style={[styles.row, { height: ROW_H, opacity: rowOpacity, overflow: 'hidden' }]}>
       {/* Капсула-подсказка «Следующим» справа при свайпе влево */}
       <Animated.View
         pointerEvents="none"
@@ -840,11 +820,9 @@ export const QueueView: React.FC<Props> = React.memo(({
 
   const renderItem = useCallback(
     ({ item }: { item: { track: TrackFile; qi: number } }) => {
-      const curIdx = currentTrackIndex >= 0 ? currentTrackIndex : currentIndex;
       const isCurrent = currentTrackId ? item.track.id === currentTrackId : item.qi === currentIndex;
-      const isPast = item.qi < curIdx;
-      const nextTarget = item.qi < curIdx ? curIdx : curIdx + 1;
-      const canPlayNext = !isCurrent && item.qi !== nextTarget && localTracks.length > 1;
+      const isPast = false;
+      const canPlayNext = !isCurrent && localTracks.length > 1;
       return (
         <QueueRow
           track={item.track}

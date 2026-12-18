@@ -1,4 +1,4 @@
-import React, { useRef, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import {
   Animated,
   LayoutChangeEvent,
@@ -42,6 +42,16 @@ export const SheetSwitcher: React.FC<Props> = React.memo(({ onOpenQueue, onOpenL
   const [shareReady, setShareReady] = useState(false);
   const shareActiveRef = useRef(false);
   const shareReadyRef = useRef(false);
+  const springBackTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (springBackTimerRef.current) {
+        clearTimeout(springBackTimerRef.current);
+        springBackTimerRef.current = null;
+      }
+    };
+  }, []);
 
   const cbs = useRef({ onOpenQueue, onOpenLyrics, onShareTrack });
   cbs.current = { onOpenQueue, onOpenLyrics, onShareTrack };
@@ -50,16 +60,23 @@ export const SheetSwitcher: React.FC<Props> = React.memo(({ onOpenQueue, onOpenL
   maxTravel.current = max;
 
   const springBack = () => {
+    if (springBackTimerRef.current) {
+      clearTimeout(springBackTimerRef.current);
+      springBackTimerRef.current = null;
+    }
     shareActiveRef.current = false;
     shareReadyRef.current = false;
-    setShareActive(false);
     setShareReady(false);
     shareDetent.current = false;
     lastHapticStep.current = 0;
     Animated.parallel([
-      Animated.spring(x, { toValue: 0, useNativeDriver: false, damping: 18, stiffness: 240, mass: 0.9 }),
-      Animated.spring(y, { toValue: 0, useNativeDriver: false, damping: 18, stiffness: 240, mass: 0.9 }),
-    ]).start();
+      Animated.spring(x, { toValue: 0, useNativeDriver: true, damping: 18, stiffness: 240, mass: 0.9 }),
+      Animated.spring(y, { toValue: 0, useNativeDriver: true, damping: 18, stiffness: 240, mass: 0.9 }),
+    ]).start(({ finished }) => {
+      if (finished && !shareActiveRef.current) {
+        setShareActive(false);
+      }
+    });
   };
 
   const responder = useRef(
@@ -68,6 +85,10 @@ export const SheetSwitcher: React.FC<Props> = React.memo(({ onOpenQueue, onOpenL
       onMoveShouldSetPanResponder: () => true,
       onPanResponderTerminationRequest: () => false,
       onPanResponderGrant: () => {
+        if (springBackTimerRef.current) {
+          clearTimeout(springBackTimerRef.current);
+          springBackTimerRef.current = null;
+        }
         detent.current = false;
         shareDetent.current = false;
         lastHapticStep.current = 0;
@@ -130,7 +151,7 @@ export const SheetSwitcher: React.FC<Props> = React.memo(({ onOpenQueue, onOpenL
       },
       onPanResponderRelease: (_, g) => {
         // Сработал жест Share
-        if (g.dy <= SHARE_THRESHOLD) {
+        if (shareActiveRef.current && g.dy <= SHARE_THRESHOLD) {
           Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success);
           cbs.current.onShareTrack?.();
           springBack();
@@ -143,10 +164,14 @@ export const SheetSwitcher: React.FC<Props> = React.memo(({ onOpenQueue, onOpenL
         const fling = Math.abs(g.vx) > 0.6 && Math.abs(v) > m * 0.35;
         const dir = v > 0 ? 1 : -1;
         if (Math.abs(v) >= m * 0.82 || fling) {
-          Animated.timing(x, { toValue: dir * m, duration: 90, useNativeDriver: false }).start(() => {
+          Animated.timing(x, { toValue: dir * m, duration: 90, useNativeDriver: true }).start(() => {
             if (dir > 0) cbs.current.onOpenQueue();
             else cbs.current.onOpenLyrics();
-            setTimeout(springBack, 120);
+            if (springBackTimerRef.current) clearTimeout(springBackTimerRef.current);
+            springBackTimerRef.current = setTimeout(() => {
+              springBackTimerRef.current = null;
+              springBack();
+            }, 120);
           });
         } else {
           springBack();
@@ -176,20 +201,25 @@ export const SheetSwitcher: React.FC<Props> = React.memo(({ onOpenQueue, onOpenL
     extrapolate: 'clamp',
   });
 
-  // Морфинг капсулы в большой светящийся круг
-  const thumbWidth = y.interpolate({
+  // Нативный морфинг капсулы в светящийся шар через scale (100% UI-поток, без JS-лагов)
+  const thumbScaleX = y.interpolate({
     inputRange: [SHARE_THRESHOLD, 0],
-    outputRange: [CIRC_SIZE, THUMB_W],
+    outputRange: [CIRC_SIZE / THUMB_W, 1],
     extrapolate: 'clamp',
   });
-  const thumbHeight = y.interpolate({
+  const thumbScaleY = y.interpolate({
     inputRange: [SHARE_THRESHOLD, 0],
-    outputRange: [CIRC_SIZE, THUMB_H],
+    outputRange: [CIRC_SIZE / THUMB_H, 1],
     extrapolate: 'clamp',
   });
-  const thumbRadius = y.interpolate({
+  const invIconScaleX = y.interpolate({
     inputRange: [SHARE_THRESHOLD, 0],
-    outputRange: [CIRC_SIZE / 2, THUMB_H / 2],
+    outputRange: [THUMB_W / CIRC_SIZE, 1],
+    extrapolate: 'clamp',
+  });
+  const invIconScaleY = y.interpolate({
+    inputRange: [SHARE_THRESHOLD, 0],
+    outputRange: [THUMB_H / CIRC_SIZE, 1],
     extrapolate: 'clamp',
   });
 
@@ -300,10 +330,10 @@ export const SheetSwitcher: React.FC<Props> = React.memo(({ onOpenQueue, onOpenL
           style={[
             styles.thumb,
             {
-              width: thumbWidth,
-              height: thumbHeight,
-              borderRadius: thumbRadius,
-              transform: [{ translateX: x }, { translateY: y }],
+              width: THUMB_W,
+              height: THUMB_H,
+              borderRadius: THUMB_H / 2,
+              transform: [{ translateX: x }, { translateY: y }, { scaleX: thumbScaleX }, { scaleY: thumbScaleY }],
               backgroundColor: shareReady ? colors.accent : 'rgba(255, 255, 255, 0.16)',
               borderColor: shareReady ? colors.accent : 'rgba(255, 255, 255, 0.28)',
               shadowColor: shareReady ? colors.accent : '#000',
@@ -321,17 +351,19 @@ export const SheetSwitcher: React.FC<Props> = React.memo(({ onOpenQueue, onOpenL
             <Ionicons name="chevron-forward" size={14} color="rgba(255,255,255,0.7)" />
           </Animated.View>
 
-          {/* Режим поделиться: крупная иконка Share */}
+          {/* Режим поделиться: крупная иконка Share (компенсируем scale родителя, чтобы иконка не растягивалась) */}
           <Animated.View
             style={[
               styles.shareIconWrap,
               {
                 opacity: shareIconOpacity,
                 transform: [
+                  { scaleX: invIconScaleX },
+                  { scaleY: invIconScaleY },
                   {
                     scale: y.interpolate({
                       inputRange: [SHARE_THRESHOLD, -30],
-                      outputRange: [1.2, 0.7],
+                      outputRange: [1.15, 0.7],
                       extrapolate: 'clamp',
                     }),
                   },

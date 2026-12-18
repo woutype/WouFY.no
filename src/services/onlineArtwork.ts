@@ -27,19 +27,25 @@ export async function searchOnlineCovers(artist: string, title: string): Promise
     const query = `${cleanArtist} ${cleanTitle}`.trim();
     if (!query) return [];
 
-    const url = `https://itunes.apple.com/search?term=${encodeURIComponent(query)}&entity=song&limit=6`;
-    const ctrl = new AbortController();
-    const tId = setTimeout(() => ctrl.abort(), 7000);
-    let res: Response;
-    try {
-      res = await fetch(url, { signal: ctrl.signal });
-    } finally {
-      clearTimeout(tId);
-    }
-    if (!res.ok) return [];
+    const fetchStore = async (country?: string): Promise<any[]> => {
+      const suffix = country ? `&country=${country}` : '';
+      const url = `https://itunes.apple.com/search?term=${encodeURIComponent(query)}&entity=song&limit=6${suffix}`;
+      const ctrl = new AbortController();
+      const tId = setTimeout(() => ctrl.abort(), 7000);
+      try {
+        const res = await fetch(url, { signal: ctrl.signal });
+        if (!res.ok) return [];
+        const json = await res.json();
+        return Array.isArray(json.results) ? json.results : [];
+      } catch {
+        return [];
+      } finally {
+        clearTimeout(tId);
+      }
+    };
 
-    const json = await res.json();
-    const results: any[] = json.results ?? [];
+    const [ruRes, globalRes] = await Promise.all([fetchStore('RU'), fetchStore()]);
+    const results: any[] = [...ruRes, ...globalRes];
 
     const list: OnlineCoverResult[] = [];
     const seen = new Set<string>();

@@ -1,7 +1,8 @@
 import * as FileSystem from 'expo-file-system/legacy';
 import { TrackFile } from '../types';
-import { DATA_DIR, LEGACY_DIR } from './library';
+import { DATA_DIR, LEGACY_DIR, resolveTrackUri } from './library';
 import { parseAudioTags } from './id3Parser';
+import { embedLyricsIntoMp3 } from './id3Writer';
 import { isLyricsOnlineAllowed } from './networkAccess';
 
 export interface LyricLine {
@@ -645,6 +646,10 @@ export async function loadLyrics(track: TrackFile, duration: number, allowOnline
   if (onlinePlain) {
     const plain = plainLinesOf(onlinePlain);
     if (plain.length) {
+      if (track.extension === 'mp3') {
+        const resolvedUri = resolveTrackUri(track.uri || track.id);
+        embedLyricsIntoMp3(resolvedUri, onlinePlain).catch(() => {});
+      }
       return { lines: buildEstimate(plain, duration), synced: false, source: 'estimate', plain, forDuration: duration };
     }
   }
@@ -659,8 +664,8 @@ const fmt = (t: number) => {
   return `${String(m).padStart(2, '0')}:${s.toFixed(2).padStart(5, '0')}`;
 };
 
-/** Сохраняет разметку строго в кэш (.woufy/lyrics_cache/), не трогая папку Music */
-export async function saveLrc(track: TrackFile, lines: LyricLine[]): Promise<string> {
+/** Сохраняет разметку в кэш приложения И автоматически вшивает текст с тайм-кодами прямо в MP3-файл (USLT + SYLT) */
+export async function saveLrc(track: TrackFile, lines: LyricLine[], embedInFile = true): Promise<string> {
   const header = `[ti:${track.title}]\n[ar:${track.artist}]\n[by:Woufy]\n`;
   const body = lines.map((l) => `[${fmt(l.time)}]${l.text}`).join('\n');
   const content = `${header}${body}\n`;
@@ -671,6 +676,13 @@ export async function saveLrc(track: TrackFile, lines: LyricLine[]): Promise<str
     await FileSystem.writeAsStringAsync(cp, content);
   } catch (e) {
     console.warn('[lyrics] failed to write to cache:', e);
+  }
+
+  // Автоматически вшиваем синхронизированный текст прямо в теги MP3 (USLT с LRC + бинарный SYLT)
+  if (embedInFile && track.extension === 'mp3' && lines.length >= 2) {
+    const resolvedUri = resolveTrackUri(track.uri || track.id);
+    const synced = lines.map((l) => ({ time: l.time, text: l.text }));
+    embedLyricsIntoMp3(resolvedUri, body, synced).catch(() => {});
   }
 
   return cp;
